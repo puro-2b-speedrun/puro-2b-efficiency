@@ -1,0 +1,226 @@
+\documentclass{article}
+\usepackage{iclr2027_conference,times}
+
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{microtype}
+\usepackage{multirow}
+\usepackage{xcolor}
+
+\setlist[enumerate]{leftmargin=1.6em, itemsep=2pt, topsep=3pt, parsep=0pt}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!55!black,
+  citecolor=blue!55!black,
+  urlcolor=blue!55!black
+}
+
+\title{Toward Halving the Pretraining Compute of Puro-2B: \\
+Single-Kernel MoE, Data Curriculum, and 32\,GB Multi-Node Co-Design}
+
+\author{Changxun Pan, Junhao Huang, Zhengyang Zhang \\
+Institute for Interdisciplinary Information Sciences (IIIS), Tsinghua University \\
+\texttt{pancx24@mails.tsinghua.edu.cn}
+}
+
+\iclrfinalcopy
+
+\begin{document}
+\maketitle
+\lhead{Mid-term Report --- LLMs from Scratch (Fall 2026), Speedrun Track (Topic 1)}
+
+\begin{abstract}
+Puro-2B~\citep{puro2b2026} achieves a 15-benchmark average of 57.81 using 22,514 active RTX~5090 GPU-hours over 1.40\,T tokens ($\approx 700$ tokens/parameter). Our goal is to match this quality with $\ge 30\%$ less compute ($\le 15{,}760$ GPU-hours) on 32\,GB non-NVLink RTX~5090 clusters. At mid-term, we completed H100 prototyping and cross-node verification on the locked 1.4006\,T corpus (\texttt{puro-historical-v1-20261202}) with zero external data: (1) a single-kernel \texttt{FastGroupedMoE} paired with 3D batched \texttt{MuonHyperball} and router variance scaling (\texttt{scale=2.5}), replacing stock Megatron MoE ($1.5\text{--}2.2\times$ slower than Dense); (2) Phase-1 \texttt{RegMix} reweighting, Phase-2 \texttt{Tail-55\%} truncation, and frozen-router MoE souping; and (3) cross-node \texttt{PP=4} rebalancing (\texttt{7|8|8|5}) fitting full-attention 3.1\,B MoE under 32\,GB VRAM ($29.82$\,GB at worst-case \texttt{DP=1}, $\approx 26$\,GB at 96-GPU \texttt{DP=24}). On the full-size 2B architecture over a scaled-down two-stage horizon (14--17\,B tokens, $\approx 1\%$ of 1.4\,T; full 1.4\,T pending RTX~5090 access), our recipe reaches \textbf{35.64\%} across all 15 official benchmarks (64,464 questions) with 45\% less Phase-2 compute versus \textbf{35.28\%} for our reproduced official Dense baseline (100\% P2; \textbf{+0.36\,pp}), projecting \textbf{11,343 RTX~5090 GPU-hours (-49.6\%)} at 1.4\,T. We also report two controlled negative results, a 4-scale scaling law (0.27\% Leave-2B-Out blind error), and open questions ahead of RTX~5090 production.
+\end{abstract}
+
+\section{Problem Formulation and Co-Design Overview}
+\label{sec:intro}
+
+Puro-2B is a 28-layer, $H=2048$, $V=151{,}936$ untied decoder-only Transformer trained with Blockwise FP8 linear layers, \texttt{MuonHyperball} (\texttt{MuonH}), and a two-phase curriculum: Phase~1 (439\,B tokens, 6,009 GPU-h on $24\times 5090$) and Phase~2 (960\,B tokens, 16,505 GPU-h on $96\times 5090$), followed by constant low-LR checkpoint souping~\citep{puro2b2026}. Auditing the official \texttt{Puro-Megatron} FLOP breakdown ($S=4096$) and data shards reveals three orthogonal inefficiencies:
+\begin{enumerate}
+  \item \textbf{Overtrained Dense FFN Bottleneck (54.05\% FLOPs):} At $\approx 700$ tokens/parameter, Puro-2B is heavily capacity-limited, yet spends 54.05\% of per-token compute on dense SwiGLU MLPs ($2048 \to 6144 \to 2048$; Attention takes 30.03\%, untied BF16 LM Head 15.92\%).
+  \item \textbf{Unbalanced Phase-1 Mix and Long Phase-2 Tail (73.3\% GPU-h):} Official Phase~1 allocates 49.2\% to web/synthetic text and only 10.0\% to Math+Code. Meanwhile, Phase~2 (73.3\% of total GPU-hours) is strictly quality-ordered, with Math density rising monotonically from 19.9\% to 27.9\%.
+  \item \textbf{Consumer 32\,GB Multi-Node Constraints:} Replacing dense MLPs with sparse experts increases total parameters ($2.03\text{\,B}\to 3.09\text{\,B}$), which overflows the 32\,GB VRAM limit under the official \texttt{9|9|9|1} pipeline layout ($36.78$\,GB on Stage~0) and requires careful cross-node parallelism without NVLink.
+\end{enumerate}
+
+Our default production baseline (\textbf{Tier~1}, Figure~\ref{fig:fig1}b) combines architectural speedup (Pillar~1) with token reduction (Pillar~2) while keeping 100\% full causal attention and BF16 LM Head. All H100 experiments below use the locked official corpus \texttt{puro-historical-v1-20261202} (1.4006\,T tokens, zero external data) and our unified 15-benchmark evaluator (all 11 reasoning/knowledge tasks + 4 math/code generation tasks = 64,464 questions, matching Puro-2B's exact 15 benchmarks, verified with zero-padding KV-cache $B{=}4 \equiv B{=}1$ equivalence checks).
+
+\section{Method and Experimental Progress}
+\label{sec:method}
+
+\subsection{Pillar 1: Single-Kernel \texttt{FastGroupedMoE}, 3D \texttt{MuonH}, and Variance Scaling}
+
+We replace each dense SwiGLU MLP with 16 fine-grained experts of width $F_e = F_{\text{dense}}/8 = 768$ ($2\times$ total MLP capacity) and top-$k$ auxiliary-loss-free routing ($k{=}3$: 37.5\% active MLP width, $-33.8\%$ theoretical FLOPs; $k{=}2$: 25\% active, $-40.5\%$ FLOPs). Making this work at True-2B scale required resolving one systems wall and two numerical mismatches:
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig1_moe_and_budget.pdf}
+  \vspace{-1.4em}
+  \caption{\textbf{Pillar~1 kernel wall and Tier-1 compute budget.} (a) Stock Megatron \texttt{TEGroupedMLP} is $1.52\text{--}2.23\times$ slower than Dense due to Python per-expert dispatch loops; single-kernel \texttt{FastGroupedMoE v3} cuts single-layer time by $-56\%$ ($1.36$\,ms vs.\ $3.08$\,ms). (b) Combining Pillar~1 and Pillar~2 projects 11,343 RTX~5090 GPU-hours ($-49.6\%$), leaving a $+19.6$\,pp margin below the $-30\%$ target.}
+  \label{fig:fig1}
+  \vspace{-0.6em}
+\end{figure}
+
+\textbf{Single-Kernel MoE Engine.} Benchmarking stock \texttt{Puro-Megatron} (\texttt{TEGroupedMLP}, TE~2.12) on H100 exposed a severe regression: 20+ Python \texttt{for}-loops per layer launch 16 small GEMMs sequentially, making MoE $1.52\text{--}2.23\times$ \emph{slower} than Dense (Figure~\ref{fig:fig1}a). We wrote \texttt{FastGroupedMoE v3}, packing experts into contiguous 3D tensors $[E, 2F_e, H]$ and executing a single \texttt{torch.\_grouped\_mm} preceded by fused Triton routing/permutation kernels with zero CPU--GPU synchronization. Single-layer time drops from $6.87$\,ms to \textbf{1.355\,ms} ($-56\%$ vs.\ FP8 Dense), translating into \textbf{$-10.6\%$} ($k{=}3$: $9.65$ vs.\ $10.80$\,s/it) and \textbf{$-16.0\%$} ($k{=}2$: $9.07$\,s/it) end-to-end True-2B wall-clock speedups on $4\times\text{H100}$.
+
+\textbf{3D Batched \texttt{MuonHyperball} and Master-Param Bugfix.} Stock \texttt{MuonH} only handles 2D matrices (\texttt{len(p.shape)==2}) and computes a single global Frobenius norm. We extended \texttt{MuonH} to batched 3D Newton--Schulz orthogonalization with separate SwiGLU \texttt{gate}/\texttt{up} slicing, per-expert independent hypersphere projection (\texttt{sum(dim=(-2,-1))}), and per-expert step scaling $1/\sqrt{E/k}\approx 0.35$ to match the $k/E$ reduction in per-expert batch size. Scaling to True-2B exposed a silent Megatron bug (\texttt{optimizer.py:689}): copying BF16 weights into FP32 \texttt{main\_param} dropped our 3D expert metadata, allowing per-expert norms to drift to a $1.585\times$ max/min ratio and stalling validation loss by $+0.053$\,nats. Propagating the flags locked all 16 expert radii to \textbf{1.0025$\times$} (exact BF16 precision) and immediately reversed the gap into a consistent win over Dense.
+
+\textbf{Initialization Variance Scaling (\texttt{scale=2.5}).} Even with balanced spheres, fine-grained MoE suffered an early cold-start deficit. With $F_e = F_{\text{dense}}/8$ and L1-normalized top-$k$ weights ($p_i \approx 1/k$), the initial MLP residual variance shrinks to
+\begin{equation}
+  \mathrm{Var}\!\left(\sum_{i=1}^{k} p_i y_i\right) \approx k \left(\frac{1}{k}\right)^2 \frac{F_{\text{dense}}}{8} = \frac{1}{8k}\,F_{\text{dense}} \xrightarrow{k=2} \frac{1}{16}\,F_{\text{dense}}.
+\end{equation}
+Unlike AdamW, \texttt{MuonH} fixes each expert's norm on the hypersphere and prevents weights from growing to self-heal this $4\times$ standard-deviation attenuation. Following DeepSeek-V3~\citep{deepseekv3_2024}, multiplying normalized router weights by a zero-FLOP constant \texttt{scale=2.5} (within the theoretical window $[2.0, \sqrt{8}\approx 2.83]$) restores $6.25\times$ variance. In a controlled 0.35\,B sweep (300 annealed steps), \texttt{scale=1.0 $\to$ 2.0 $\to$ 2.5} monotonically cut the \texttt{it300} gap to Dense by \textbf{$-80.7\%$} ($-0.0847$\,nats free). Transferred zero-shot to True-2B Phase~1 (10.49\,B tokens, \texttt{LR$\to$1e-5}, Table~\ref{tab:main}), \texttt{k=3 4-in-1} beats official Dense on \textbf{19/19} validation checkpoints and \textbf{10/15} benchmarks (\textbf{35.10\% vs.\ 34.53\%}, $+0.56$\,pp; HumanEval $+5.49$\,pp) while running $-10.6\%$ faster.
+
+\subsection{Pillar 2: Zero-External-Data Curriculum (\texttt{RegMix}, \texttt{Tail-55\%}, Frozen-Router Soup)}
+
+\textbf{Phase-1 \texttt{RegMix-Puro15}.} Following \citet{liu2025regmix}, we ran 32 150\,M proxy mixtures across all 10 Phase-1 domains (including all four Nemotron subsets; LOOCV $R^2=0.82$). The optimal mixture trims noisy web/synthetic text ($49.2\% \to 24.9\%$) and lifts Math+Code $3.1\times$ ($10.0\% \to 30.9\%$). On a matched 0.6\,B run (10.49\,B tokens), \texttt{RegMix-Puro15} improves Official Puro-15 by \textbf{+0.59\,pp} ($31.20\%$ vs.\ $30.61\%$, 4/4 Math+Code win, $+22\%$ rel.), equivalent to $\approx 15\%$ fewer tokens. Scanning all 26,164 official Phase-1 shards (438.95\,B tokens) confirms every domain's full-scale repetition stays well below the $4.0\times$ degradation threshold~\citep{muennighoff2023dataconstrained} (\texttt{EN 0.84$\times$, ZH 0.87$\times$, Math 1.19$\times$, Code 2.44$\times$, ArXiv 0.31$\times$}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig2_curriculum_pareto.pdf}
+  \vspace{-1.4em}
+  \caption{\textbf{Phase-2 curriculum audit and True-2B two-stage Pareto results.} (a) Uniformly sampling 5,722/57,218 official Phase-2 shards confirms a monotonic quality ramp (Math $19.9\%\to 27.9\%$); \texttt{Tail-55\%} starts directly at the 45\% offset. (b) On True-2B two-stage proxies ($\approx 14\text{--}17$\,B tokens, 64,464 Qs), \texttt{MoE k=3 + Tail-55\%} reaches 35.64\% with 45\% less Phase-2 compute, outperforming 100\% Dense (35.28\%).}
+  \label{fig:fig2}
+  \vspace{-0.6em}
+\end{figure}
+
+\textbf{Phase-2 \texttt{Tail-55\%} Truncation and Frozen-Router Soup.} Auditing 10\% of all 57,218 official Phase-2 shards shows that Phase~2 is a single continuous stream sorted from lower to higher quality (Figure~\ref{fig:fig2}a). Starting from our annealed 10.49\,B True-2B Phase-1 checkpoints, we ran an 8-way Phase-2 tournament against full 100\% two-stage official Dense (Table~\ref{tab:main}, Figure~\ref{fig:fig2}b). Skipping the first 45\% prefix and training only on the high-density 45--100\% tail (\texttt{Tail-55\%}) yields the highest overall score (\textbf{35.64\%} vs.\ Dense 100\% \textbf{35.28\%}, $+0.36$\,pp; \texttt{RK-11} $+0.96$\,pp), beating both uniform 65\% subsampling (35.57\%) and overly aggressive \texttt{Tail-45\%} (35.43\%). Finally, for Phase-3 constant-LR model souping~\citep{wortsman2022modelsoups} across 6 checkpoints, naive uniform averaging slightly perturbs router-expert alignment; freezing the router gates to the final checkpoint while averaging backbone/expert weights (\textbf{Frozen-Router Soup}) beat uniform souping in \textbf{2/2} paired True-2B trials ($35.49\%$ vs.\ $35.38\%$, $+0.11$\,pp on \texttt{tail\_55}; $35.46\%$ vs.\ $35.41\%$, $+0.05$\,pp on \texttt{unif\_65}).
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Full-size 2B (28L, $H{=}2048$) Official Puro-15 results (64,464 Qs) over scaled-down horizons ($\approx 1\%$ of 1.4\,T) and H100 step time.} Dense baselines are reproduced from scratch using unmodified official \texttt{Puro-Megatron} on locked \texttt{puro-historical-v1-20261202} with identical \texttt{MUON\_LR\_MULT=3.5}. Full 15-task breakdown in Appendix Table~\ref{tab:app15}.}
+\label{tab:main}
+\vspace{0.3em}
+\small
+\setlength{\tabcolsep}{4.8pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+True-2B Configuration & Proxy Tok & H100 s/it & Val P2 & RK-11 & MC-4 & \textbf{Avg-15} \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Phase-1 Control (5,000 steps, LR $\to$ 1e-5, $4\times\text{H100}$)}} \\
+Official 2B Dense (FP8, Natural) & 10.49\,B & 10.80 & 2.1556 & 43.14 & 10.87 & 34.53\% \\
+MoE $k{=}2$ 4-in-1 (25\% active) & 10.49\,B & \textbf{9.07} & 2.1628 & 42.39 & 11.14 & 34.06\% \\
+\textbf{MoE $k{=}3$ 4-in-1 (37.5\% active, Full Attn)} & 10.49\,B & 9.65 & \textbf{2.1485} & \textbf{43.34} & \textbf{12.42} & \textbf{35.10\%} \\
+\midrule
+\multicolumn{7}{@{}l}{\emph{Two-Stage Phase 1 + Phase 2 Proxy ($\approx 14\text{--}17$\,B total tokens, LR $\to$ 1e-5)}} \\
+Official 2B Dense + Phase-2 Full 100\% & 16.78\,B & 10.80 & 2.0361 & 42.65 & \textbf{14.99} & 35.28\% \\
+Official 2B Dense + Phase-2 \texttt{Tail-55\%} & 13.95\,B & 10.80 & 2.0556 & 43.10 & 12.63 & 34.97\% \\
+MoE $k{=}3$ + Phase-2 \texttt{Unif-65\%} ($-35\%$ P2) & 14.58\,B & 9.65 & 2.0439 & 43.17 & 14.69 & 35.57\% \\
+\textbf{MoE $k{=}3$ + Phase-2 \texttt{Tail-55\%} ($-45\%$ P2)} & 13.95\,B & 9.65 & 2.0489 & \textbf{43.62} & 13.70 & \textbf{35.64\%} \\
+\bottomrule
+\end{tabular}
+\vspace{-0.6em}
+\end{table}
+
+\section{RTX 5090 Multi-Node Co-Design and Controlled Negative Results}
+\label{sec:systems}
+
+\textbf{Disproving Single-Node \texttt{PP=2} on Real Cross-Node Hardware ($2\text{N}\times 2\text{G}$).} On a single NVLink node, \texttt{PP=2} appeared $-5.5\%$ faster than \texttt{PP=4} because NVLink masked $2\times$ larger per-GPU DP all-reduce. Testing across two physical nodes ($2\text{N}\times 2\text{G}$, \texttt{mbs=2}) reversed the verdict: \texttt{PP=2} ran \textbf{+22.4\% slower} at \texttt{GBS=64} ($2{,}663.6$ vs.\ $2{,}182.9$\,ms) and remained \textbf{+5.3\% slower} at \texttt{GBS=256} ($8{,}356.5$ vs.\ $7{,}937.8$\,ms). Analytically on a 96-GPU ($12\text{N}\times 8\text{G}$, \texttt{GBS=1536}) non-NVLink cluster, both \texttt{PP=4} and \texttt{PP=2} keep pipeline P2P intra-node and send the same $12.36$\,GB/node across inter-node NICs under hierarchical all-reduce, yet \texttt{PP=2} saves only $2.7\%$ bubble ($8.6\%\to 5.9\%$) at the cost of \textbf{2.04$\times$ per-GPU PCIe DP traffic} ($6.05$ vs.\ $2.96$\,GB) and half as many overlap microbatches (16 vs.\ 32). We therefore lock \textbf{\texttt{PP=4}} as our production topology.
+
+\textbf{Rebalancing for 32\,GB VRAM and LM Head Compute.} Under official \texttt{9|9|9|1}, adding MoE pushes Stage~0 to $36.78$\,GB (OOM; Figure~\ref{fig:fig3}a). Naive uniform splitting (\texttt{7|7|7|7}) slows step time by \textbf{+28.6\%} ($2{,}465$ vs.\ $1{,}917$\,ms) because Stage~3's BF16 152k LM Head ($1.87$\,GFLOPs/tok) takes wall-clock time equivalent to $4\text{--}8$ FP8 layers. Rebalancing to \textbf{\texttt{7|8|8|5}} keeps full-attention $k{=}3$ at \textbf{29.82\,GB} allocated at worst-case \texttt{DP=1} ($\approx 26$\,GB at 96-GPU \texttt{DP=24}) at speed parity; \texttt{8|8|8|4} for $k{=}2$ runs \textbf{$-9.5\%$ faster} than Dense cross-node ($1{,}970$ vs.\ $2{,}177$\,ms, $31.13$\,GB reserved).
+
+\textbf{Two Controlled Negative Results.}
+(1) \emph{TE Blockwise FP8 LM Head Divergence:} Quantizing the 152k LM Head to E4M3 FP8 saved $-4.0\%$ end-to-end time and appeared lossless on small proxies, but on True-2B after \texttt{iter 1,250} logit sharpening caused a $5\times$ gradient-norm blowup ($0.35\to 4.09$) and a \textbf{$-1.39$\,pp} Avg-15 drop. Disabling this single flag restored stability immediately, confirming DeepSeek-V3's precision rule.
+(2) \emph{Pruning 3:1 SWA-1024 + GQA 16:4:} Hybrid sliding-window attention showed zero degradation at 0.17\,B ($+0.30$\,pp) and 0.6\,B ($+0.33$\,pp), but dropped \textbf{$-0.44$\,pp} relative to full-attention $k{=}3$ on True-2B ($34.66\%$ vs.\ $35.10\%$) for only $\approx 1.4\%$ H100 speedup. Because full-attention $k{=}3$ already fits under 32\,GB via \texttt{7|8|8|5}, we pruned SWA cleanly.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig3_5090_and_scaling.pdf}
+  \vspace{-1.4em}
+  \caption{\textbf{Multi-node 32\,GB feasibility and 4-scale extrapolation validation.} (a) Rebalanced \texttt{PP=4} (\texttt{7|8|8|5} / \texttt{8|8|8|4}) fits Full-Attention MoE under 32\,GB while avoiding the $+22.4\%$ cross-node \texttt{PP=2} penalty. (b) 4-scale iso-annealed Chinchilla fit (13 points, $\text{RMSE}=0.0143$\,nats) blind-predicts held-out True-2B at 4.19\,B within \textbf{0.27\%} error.}
+  \label{fig:fig3}
+  \vspace{-0.6em}
+\end{figure}
+
+\section{Extrapolation Accuracy, Honest Risks, and Next Steps}
+\label{sec:scaling}
+
+\textbf{Bridging the $\approx 17$\,B $\to$ 1.4\,T Scale Gap.} Our True-2B evaluations cover $\approx 1\%$ of the full 1.4\,T horizon ($7\text{--}12$ tokens/parameter, the undertrained regime \emph{least} favorable to MoE). To verify behavior toward 700\,TPP, we combine three checks: (i) overtraining small proxies to \textbf{220\,TPP} (0.17\,B: $+1.45$\,pp, 8/8 benchmark sweep) and \textbf{83.5\,TPP} (0.6\,B: 220\,M active params surpass 2\,B Dense at 10.5\,B), confirming MoE's advantage widens with overtraining; (ii) fitting a 4-scale iso-annealed 2D Chinchilla law~\citep{hoffmann2022chinchilla} $L(N,D)=E+A/(\eta N)^\alpha + B/D^\beta$ over 13 \texttt{LR=1e-5} endpoints ($0.17\text{B}\to 2.0\text{B}$, Figure~\ref{fig:fig3}b): full fit achieves $\text{RMSE}=0.0143$\,nats (Phase~1) and $0.0122$\,nats (Phase~2), and a strict \textbf{Leave-2B-Out blind test} predicts held-out True-2B at 4.19\,B to \textbf{0.27\%} error ($2.277$ vs.\ $2.283$\,nats; OOS 2B $\text{RMSE}=0.0285$). Across all fixed irreducible-entropy checks $E\in[1.2, 1.8]$ (zero boundary hits), MoE alone projects \textbf{$-35.6\%$ to $-52.8\%$} RTX~5090 savings at 1.4\,T; (iii) full-corpus repetition verification of \texttt{RegMix} ($\le 2.44\times$).
+
+\textbf{Main Residual Risk and Dynamic Fallback.} The main extrapolation uncertainty is whether skipping 45\% of the full 960\,B Phase~2 (\texttt{Tail-55\%}) could slightly under-train arithmetic (Table~\ref{tab:app15} already shows Dense 100\% ahead on GSM8K/MATH-500 at 14--17\,B while MoE wins overall via RK-11 and HumanEval). Because our Tier-1 budget ($-49.6\%$) sits \textbf{+19.6\,pp} below the $-30\%$ target, we plan mid-run 15-benchmark gates at the end of Phase~1 and 50\% into Phase~2, dynamically relaxing truncation to \textbf{\texttt{Tail-70\%}--\texttt{75\%}} if needed while still clearing \textbf{$-38\%$ to $-42\%$} compute savings.
+
+\textbf{Next Steps and Questions for Course Staff.} Our clean \texttt{Puro-Megatron} patch and 15-minute preflight benchmark (\texttt{bench\_5090\_preflight\_v2.sbatch}) are ready. Alongside launching Tier~1 on RTX~5090, we are also evaluating lightweight auxiliary prediction heads and Blackwell mixed-precision extensions in proxy studies for potential inclusion in our final submission once hardware step-time ratios are measured. We would appreciate staff feedback on three concrete points:
+\begin{enumerate}
+  \item \textbf{RTX~5090 Cluster Access:} What is the timeline to run our 15-minute 4-GPU preflight and schedule the full 1.4\,T production run on the course 5090 cluster?
+  \item \textbf{Phase-2 Truncation Conservatism:} Given our $+19.6$\,pp safety margin, would you recommend launching directly at \texttt{Tail-65\%}--\texttt{70\%} (prioritizing arithmetic headroom) rather than \texttt{Tail-55\%}?
+  \item \textbf{Final Evaluation Harness Parity:} To align exactly with the paper's 57.81 baseline upon HuggingFace conversion, could staff confirm the exact \texttt{lm-eval-harness} commit/prompt template (few-shot counts and \texttt{acc} vs.\ \texttt{acc\_norm}) used for official grading?
+\end{enumerate}
+
+{\small
+\setlength{\bibsep}{2.5pt}
+\bibliography{references}
+\bibliographystyle{iclr2027_conference}
+}
+
+\clearpage
+\appendix
+\section{Full 15-Benchmark Breakdown and Cross-Node Matrix}
+
+Table~\ref{tab:app15} details all 15 official Puro-2B benchmarks (64,464 questions) underlying the summary averages reported in Table~\ref{tab:main}, and Table~\ref{tab:app_sys} summarizes our real cross-node ($2\text{N}\times 2\text{G}$) latency and 32\,GB VRAM measurements.
+
+\begin{table}[h]
+\centering
+\caption{\textbf{Per-task Official Puro-15 scores (\%) on True-2B proxy runs (64,464 questions).} Phase-1 runs trained for 10.49\,B tokens; two-stage runs add Phase-2 continuation (100\% Dense: 16.78\,B total; MoE \texttt{Tail-55\%}: 13.95\,B total).}
+\label{tab:app15}
+\vspace{0.3em}
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Benchmark & Metric & P1 Dense & P1 MoE $k{=}3$ & P2 Dense 100\% & P2 MoE \texttt{Tail-55\%} & $\Delta$ (P2) \\
+\midrule
+MMLU & acc & 25.73 & 25.77 & \textbf{27.13} & 26.39 & $-0.74$ \\
+MMLU-Pro & acc & 11.73 & 11.27 & \textbf{11.42} & 11.22 & $-0.20$ \\
+ARC-Challenge & acc\_norm & 36.69 & 37.37 & 35.75 & \textbf{37.80} & $+2.05$ \\
+ARC-Easy & acc\_norm & 65.78 & 66.04 & 63.01 & \textbf{66.46} & $+3.45$ \\
+BoolQ & acc & 57.92 & \textbf{59.85} & 48.53 & 57.43 & $+8.90$ \\
+CommonsenseQA & acc & 21.13 & 20.15 & \textbf{21.13} & 20.47 & $-0.66$ \\
+HellaSwag & acc\_norm & 51.33 & 51.74 & \textbf{54.21} & 53.00 & $-1.21$ \\
+PIQA & acc\_norm & 71.16 & 72.09 & \textbf{73.12} & 72.25 & $-0.87$ \\
+SocialIQA & acc\_norm & 45.60 & 44.83 & 44.73 & \textbf{46.16} & $+1.43$ \\
+WinoGrande & acc & 56.51 & 56.12 & \textbf{58.41} & 57.54 & $-0.87$ \\
+BBH (23 subtasks) & acc & 30.96 & 31.54 & \textbf{31.76} & 31.06 & $-0.70$ \\
+\midrule
+\emph{RK-11 Average} & \emph{mean} & \emph{43.14} & \emph{43.34} & \emph{42.65} & \textbf{\emph{43.62}} & $+0.96$ \\
+\midrule
+GSM8K & 8-shot EM & 5.16 & 3.71 & \textbf{11.22} & 8.19 & $-3.03$ \\
+MATH-500 & 4-shot EM & 3.00 & 3.60 & \textbf{6.60} & 4.40 & $-2.20$ \\
+HumanEval & pass@1 & 11.59 & 17.07 & 16.46 & \textbf{17.68} & $+1.22$ \\
+MBPP-Sanitized & pass@1 & 23.74 & 25.29 & \textbf{25.68} & 24.51 & $-1.17$ \\
+\midrule
+\emph{MC-4 Average} & \emph{mean} & \emph{10.87} & \emph{12.42} & \textbf{\emph{14.99}} & \emph{13.70} & $-1.30$ \\
+\midrule
+\textbf{Official Puro-15 Avg} & \textbf{15-task mean} & \textbf{34.53} & \textbf{35.10} & \textbf{35.28} & \textbf{35.64} & \textbf{+0.36} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{\textbf{Real cross-node ($2\text{N}\times 2\text{G}$, \texttt{mbs=2}, BF16 LM Head) step latency and 32\,GB VRAM audit.} All \texttt{PP=4} rebalanced configs fit under 32\,GB even at worst-case \texttt{DP=1} (dropping further by $\approx 3.5$\,GB at 96-GPU \texttt{DP=24}).}
+\label{tab:app_sys}
+\vspace{0.3em}
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{@{}llrrrrr@{}}
+\toprule
+Configuration & Layout & GBS & Median (ms) & vs.\ Base & Max Alloc (GB) & Max Rsrv (GB) \\
+\midrule
+Official Dense Baseline & \texttt{PP=4} \texttt{9|9|9|1} & 64 & 2,177.1 & 0.0\% & 30.49 & 31.46 \\
+MoE $k{=}3$ Unbalanced & \texttt{PP=4} \texttt{9|9|9|1} & 64 & --- & OOM & 36.78 & $>$32 (OOM) \\
+MoE $k{=}2$ Rebalanced & \texttt{PP=4} \texttt{8|8|8|4} & 64 & \textbf{1,970.1} & \textbf{$-9.5\%$} & 29.15 & \textbf{31.13} \\
+MoE $k{=}3$ Rebalanced & \texttt{PP=4} \texttt{7|8|8|5} & 64 & 2,182.9 & $+0.3\%$ & \textbf{28.96} & \textbf{30.32} \\
+MoE $k{=}3$ Cross-Node \texttt{PP=2} & \texttt{PP=2} \texttt{14|14} & 64 & 2,663.6 & $+22.4\%$ & 30.72 & 31.91 \\
+\midrule
+MoE $k{=}3$ High-Batch \texttt{PP=4} & \texttt{PP=4} \texttt{7|8|8|5} & 256 & \textbf{7,937.8} & \textbf{0.0\%} & \textbf{28.96} & \textbf{30.32} \\
+MoE $k{=}3$ High-Batch \texttt{PP=2} & \texttt{PP=2} \texttt{14|14} & 256 & 8,356.5 & $+5.3\%$ & 30.72 & 31.91 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}
