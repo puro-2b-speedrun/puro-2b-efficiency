@@ -65,7 +65,7 @@ def select_mtp_token_indices(
         ml = ml.reshape(B, S)
 
     jitter = 1e-5 * torch.rand((B, S), device=device, dtype=torch.float32)
-    hard_score = ml + jitter - invalid_pen
+    hard_score = (ml + jitter).masked_fill_(~valid, -torch.inf)
 
     if mode == "hard" or K < 2:
         return torch.topk(hard_score, k=K, dim=1, sorted=False).indices
@@ -75,9 +75,9 @@ def select_mtp_token_indices(
     K_rand = K - K_hard
     sel_hard = torch.topk(hard_score, k=K_hard, dim=1, sorted=False).indices
 
-    rem_valid = valid.clone()
-    rem_valid.scatter_(1, sel_hard, False)
-    rand_score = torch.rand((B, S), device=device, dtype=torch.float32) - (~rem_valid).to(torch.float32) * 1e9
+    # When valid tokens run out, prefer unused padding to any hard token.
+    rand_score = torch.rand((B, S), device=device, dtype=torch.float32) - invalid_pen
+    rand_score.scatter_(1, sel_hard, -2e9)
     sel_rand = torch.topk(rand_score, k=K_rand, dim=1, sorted=False).indices
     return torch.cat([sel_hard, sel_rand], dim=1)
 

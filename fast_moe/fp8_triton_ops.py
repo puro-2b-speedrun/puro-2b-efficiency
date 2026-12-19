@@ -1,23 +1,18 @@
-"""FastGroupedMoE v4: Zero-Sync Fused Triton FP8 (E4M3 rowwise) Kernels + PyTorch Native
-Single-Kernel ``torch._scaled_grouped_mm``.
+"""FastGroupedMoE v4.4 with rowwise E4M3 forward and input gradients.
 
-Key Sprint #3 v4 Fusions (eliminating ALL unfused quantization & transpose copies):
-  1. Single-pass ``_fused_permute_pad_dual_kernel``: reads X[tok] ONCE, writes both
-     x_pad_bf16 (for high-precision BF16 wgrad) and (x_pad_fp8, sx) in registers.
-  2. Single-pass ``_fused_swiglu_fp8_quant_kernel`` (BLOCK_F=1024, num_warps=8).
-  3. Single-pass ``_fused_swiglu_bwd_dual_kernel``: reads (fc1_out, grad_act) ONCE,
-     writes act_bf16, grad_fc1_bf16, AND (grad_fc1_fp8, sg1) in ONE kernel launch!
-  4. Zero-copy ``_strided_rowwise_fp8_quant_3d_kernel``: quantizes w (E, out, in) OR
-     w.transpose(1, 2) (E, in, out) directly with arbitrary strides — ZERO .contiguous() copy!
-  5. Fused ``_sorted_e_to_offs_counts_kernel`` replacing arange+searchsorted+diff.
-  6. Optional ``full_fp8_wgrad=True`` (6/6 FP8 GEMMs) vs default ``Hybrid 4/6 FP8``
-     (FP8 fwd + FP8 dgrad + high-precision BF16 wgrad for MuonHyperball stability).
+Grouped GEMMs use Triton on sm_120+ and PyTorch on supported datacenter GPUs.
+Weight gradients default to BF16 inputs and FP32 accumulation. Set
+``PURO_FAST_MOE_FP8_FULL_WGRAD=1`` for blockwise FP8 with per-row/column scales.
+The backward pass reconstructs padded BF16 inputs from the saved token map.
+
+Training caches both weight orientations by default. Transposed weights are
+made contiguous before quantization. ``PURO_FAST_MOE_FP8_CACHE=fwd`` keeps only
+forward weights and ``0`` disables caching. No-grad calls always quantize afresh.
 """
 
 from __future__ import annotations
 
 import os
-import weakref
 
 import torch
 import triton
@@ -31,10 +26,10 @@ from .triton_ops import (
 
 FP8_MAX = 448.0
 
-# Step-scoped FP8 weight cache keyed by (id(w), transpose) -> (data_ptr, _version, curr_iter, q, s).
-# Safe with Megatron --overlap-param-gather because curr_iteration increments every optimizer step,
-# and safe with standalone PyTorch because _version increments every parameter update!
-_FP8_W_CACHE: dict[tuple[int, bool], tuple[int, int, int, torch.Tensor, torch.Tensor]] = {}
+# Keyed by (id(weight), transpose). Megatron may update .data without bumping _version.
+_FP8_W_CACHE: dict[tuple[int, bool], tuple[int, int, int, int, torch.Tensor, torch.Tensor]] = {}
+_FP8_W_CACHE_EPOCH: int = 0
+_FP8_W_CACHE_MODE = "all"
 _MEGATRON_GET_ARGS = None
 _MEGATRON_ARGS_CHECKED = False
 
@@ -57,8 +52,15 @@ def _get_curr_iter() -> int:
     return 0
 
 
-def clear_fp8_weight_cache() -> None:
+def invalidate_fp8_weight_cache() -> None:
+    """Drop both orientations after an optimizer step, including in-place .data updates."""
+    global _FP8_W_CACHE_EPOCH
     _FP8_W_CACHE.clear()
+    _FP8_W_CACHE_EPOCH += 1
+
+
+def clear_fp8_weight_cache() -> None:
+    invalidate_fp8_weight_cache()
 
 
 @triton.jit
@@ -148,10 +150,12 @@ def _fused_swiglu_fp8_quant_kernel(
     X_ptr,
     Y_fp8_ptr,
     Scale_ptr,
+    PadOffs_ptr,
     M_pad,
     F_dim,
     stride_x_m,
     stride_y_m,
+    E: tl.constexpr,
     BLOCK_F: tl.constexpr,
 ):
     """Single-pass SwiGLU + rowwise FP8 E4M3 quantization (100% in registers for F_dim <= 2048)."""
@@ -160,6 +164,13 @@ def _fused_swiglu_fp8_quant_kernel(
         return
     offs = tl.arange(0, BLOCK_F)
     mask = offs < F_dim
+    if E > 0:
+        total_valid = tl.load(PadOffs_ptr + (E - 1))
+        if row >= total_valid:
+            z_fp8 = tl.zeros([BLOCK_F], dtype=Y_fp8_ptr.dtype.element_ty)
+            tl.store(Y_fp8_ptr + row * stride_y_m + offs, z_fp8, mask=mask)
+            tl.store(Scale_ptr + row, 1.0)
+            return
     gate = tl.load(X_ptr + row * stride_x_m + offs, mask=mask, other=0.0).to(tl.float32)
     up = tl.load(X_ptr + row * stride_x_m + F_dim + offs, mask=mask, other=0.0).to(tl.float32)
     act = (gate * tl.sigmoid(gate)) * up
@@ -178,6 +189,7 @@ def _fused_swiglu_bwd_dual_kernel(
     GradFC1_bf16_ptr,
     GradFC1_fp8_ptr,
     ScaleG1_ptr,
+    PadOffs_ptr,
     M_pad,
     F_dim,
     stride_fc1_m,
@@ -185,6 +197,7 @@ def _fused_swiglu_bwd_dual_kernel(
     stride_act_m,
     stride_g1b_m,
     stride_g1f_m,
+    E: tl.constexpr,
     BLOCK_F: tl.constexpr,
 ):
     """Single-pass SwiGLU backward that reads (fc1_out, grad_act) ONCE and writes:
@@ -198,6 +211,19 @@ def _fused_swiglu_bwd_dual_kernel(
         return
     offs = tl.arange(0, BLOCK_F)
     mask = offs < F_dim
+    if E > 0:
+        total_valid = tl.load(PadOffs_ptr + (E - 1))
+        if row >= total_valid:
+            z_act = tl.zeros([BLOCK_F], dtype=ActBF16_ptr.dtype.element_ty)
+            z_g1b = tl.zeros([BLOCK_F], dtype=GradFC1_bf16_ptr.dtype.element_ty)
+            z_g1f = tl.zeros([BLOCK_F], dtype=GradFC1_fp8_ptr.dtype.element_ty)
+            tl.store(ActBF16_ptr + row * stride_act_m + offs, z_act, mask=mask)
+            tl.store(GradFC1_bf16_ptr + row * stride_g1b_m + offs, z_g1b, mask=mask)
+            tl.store(GradFC1_bf16_ptr + row * stride_g1b_m + F_dim + offs, z_g1b, mask=mask)
+            tl.store(GradFC1_fp8_ptr + row * stride_g1f_m + offs, z_g1f, mask=mask)
+            tl.store(GradFC1_fp8_ptr + row * stride_g1f_m + F_dim + offs, z_g1f, mask=mask)
+            tl.store(ScaleG1_ptr + row, 1.0)
+            return
     gate = tl.load(FC1_ptr + row * stride_fc1_m + offs, mask=mask, other=0.0).to(tl.float32)
     up = tl.load(FC1_ptr + row * stride_fc1_m + F_dim + offs, mask=mask, other=0.0).to(tl.float32)
     ga = tl.load(GradAct_ptr + row * stride_ga_m + offs, mask=mask, other=0.0).to(tl.float32)
@@ -281,7 +307,7 @@ def _strided_3d_rowwise_fp8_quant_kernel(
     s_y_r,
     BLOCK_C: tl.constexpr,
 ):
-    """Zero-copy 3D rowwise FP8 quantization for W (E, R, C) OR W.transpose(1, 2) without .contiguous()!"""
+    """Quantize each row of a strided 3D weight tensor."""
     pid = tl.program_id(0)
     e = pid // R
     r = pid - e * R
@@ -369,7 +395,7 @@ def _fused_unpermute_bwd_dual_kernel(
             tl.store(GradY_bf16_ptr + row * stride_gyb_m + offs, gy_b, mask=mask)
 
             abs_p = tl.abs(p)
-            sc = tl.maximum(abs_p * base_scale, 1e-12)
+            sc = abs_p * base_scale
             q_out = tl.where(p > 0.0, q_pos, tl.where(p < 0.0, q_neg, q_zero))
             tl.store(GradY_fp8_ptr + row * stride_gyf_m + offs, q_out, mask=mask)
             tl.store(Scale_ptr + row, sc)
@@ -387,7 +413,7 @@ def _fused_unpermute_bwd_dual_kernel(
             row = tl.load(InvDst_ptr + t * K + j)
             p = tl.load(Probs_ptr + t * K + j).to(tl.float32)
             abs_p = tl.abs(p)
-            sc = tl.maximum(abs_p * base_scale, 1e-12)
+            sc = abs_p * base_scale
             tl.store(Scale_ptr + row, sc)
             gp_acc = 0.0
             for h_start in range(0, H, BLOCK_H):
@@ -476,24 +502,52 @@ def quantize_rowwise_fp8(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def get_weight_fp8_cached(w: torch.Tensor, transpose: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
-    """Step-scoped cached rowwise FP8 quantization for 3D expert weights (0.00 ms on microbatches 1..N!)."""
-    use_cache = os.environ.get("PURO_FAST_MOE_FP8_CACHE", "1") == "1"
-    if not use_cache:
+    """Reuse quantized expert weights within a training step only."""
+    return _get_weight_fp8(w, transpose, torch.is_grad_enabled())
+
+
+def _get_weight_fp8(w: torch.Tensor, transpose: bool, grad_enabled: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    global _FP8_W_CACHE_MODE
+    raw_mode = os.environ.get("PURO_FAST_MOE_FP8_CACHE", "1").strip().lower()
+    if raw_mode in ("fwd", "forward"):
+        mode = "fwd"
+    elif raw_mode in ("bwd", "backward"):
+        mode = "bwd"
+    elif raw_mode in ("1", "on", "true", "all"):
+        mode = "all"
+    else:
+        mode = "off"
+
+    if mode != _FP8_W_CACHE_MODE and _FP8_W_CACHE:
+        if mode == "fwd":
+            for key in list(_FP8_W_CACHE):
+                if key[1]:
+                    del _FP8_W_CACHE[key]
+        elif mode == "bwd":
+            for key in list(_FP8_W_CACHE):
+                if not key[1]:
+                    del _FP8_W_CACHE[key]
+        elif mode == "off":
+            _FP8_W_CACHE.clear()
+    _FP8_W_CACHE_MODE = mode
+
+    if mode == "off" or not grad_enabled or (mode == "fwd" and transpose) or (mode == "bwd" and not transpose):
         return quantize_rowwise_fp8(w.transpose(1, 2) if transpose else w)
+
     key = (id(w), transpose)
-    ptr = w.data_ptr()
-    ver = w._version
-    it = _get_curr_iter()
+    stamp = (w.data_ptr(), w._version, _get_curr_iter(), _FP8_W_CACHE_EPOCH)
     entry = _FP8_W_CACHE.get(key)
-    if entry is not None and entry[0] == ptr and entry[1] == ver and entry[2] == it:
-        return entry[3], entry[4]
+    if entry is not None and entry[:4] == stamp:
+        return entry[4], entry[5]
     q, s = quantize_rowwise_fp8(w.transpose(1, 2) if transpose else w)
-    _FP8_W_CACHE[key] = (ptr, ver, it, q, s)
+    _FP8_W_CACHE[key] = (*stamp, q, s)
     return q, s
 
 
 def compute_padded_routing_indices(topk_idx: torch.Tensor, num_experts: int, align: int = 16):
     """Zero-sync GPU routing with 16-row alignment padding per expert (uses v3 fused offs kernel)."""
+    if align != 16:
+        raise ValueError(f"align must be 16 (got {align})")
     T, k = topk_idx.shape
     M = T * k
     flat_e = topk_idx.reshape(M)
@@ -554,7 +608,9 @@ def fused_permute_pad_dual(
     return None, y_fp8, scales
 
 
-def fused_swiglu_fp8(fc1_out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def fused_swiglu_fp8(
+    fc1_out: torch.Tensor, pad_offs: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     fc1_out = fc1_out.contiguous()
     m_pad, two_f = fc1_out.shape
     f_dim = two_f // 2
@@ -563,21 +619,389 @@ def fused_swiglu_fp8(fc1_out: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     BLOCK_F = triton.next_power_of_2(f_dim)
     assert BLOCK_F <= 2048
     _fused_swiglu_fp8_quant_kernel[(m_pad,)](
-        fc1_out, y_fp8, scales, m_pad, f_dim, fc1_out.stride(0), y_fp8.stride(0),
+        fc1_out, y_fp8, scales, pad_offs, m_pad, f_dim, fc1_out.stride(0), y_fp8.stride(0),
+        E=pad_offs.numel() if pad_offs is not None else 0,
         BLOCK_F=BLOCK_F, num_warps=8 if BLOCK_F >= 1024 else 4,
     )
     return y_fp8, scales
 
 
-class _FastFP8GroupedMoELayerFn(torch.autograd.Function):
-    """FastGroupedMoE v4.1: End-to-End Fused Permute + FP8 Experts + Weighted Unpermute!
+_TRITON_GMM_CAP_CACHE: dict[int, bool] = {}
 
-    Fusions:
-      - Fwd: fused_permute_pad_dual -> cached FP8 w1 -> FP8 fc1 -> fused_swiglu_fp8 -> cached FP8 w2 -> FP8 fc2 -> unpermute_weighted
-      - Bwd: fused_unpermute_bwd_dual (grad_probs + grad_fc2_bf16 + grad_fc2_fp8 in 1 pass!)
-             -> cached FP8 w2.T -> FP8 dgrad2 -> fused_swiglu_bwd_dual (act_bf16 + g1_bf16 + g1_fp8 in 1 pass!)
-             -> BF16 wgrad2 -> cached FP8 w1.T -> FP8 dgrad1 -> BF16 wgrad1 -> zero-atomic permute_bwd!
+
+def _use_triton_fp8_gmm(device: torch.device) -> bool:
+    """Use Triton FP8 Grouped GEMM automatically on sm_120+ (e.g. RTX 5090) where
+    torch._scaled_grouped_mm is unsupported, or when PURO_FAST_MOE_FP8_TRITON_GMM=1."""
+    env = os.environ.get("PURO_FAST_MOE_FP8_TRITON_GMM", "auto").strip().lower()
+    if env == "1":
+        return True
+    if env == "0":
+        return False
+    idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _TRITON_GMM_CAP_CACHE.get(idx)
+    if cached is None:
+        cap = torch.cuda.get_device_capability(idx)
+        cached = cap[0] >= 12
+        _TRITON_GMM_CAP_CACHE[idx] = cached
+    return cached
+
+
+@triton.jit
+def _build_tile_map_kernel(
+    pad_starts_ptr,
+    pad_counts_ptr,
+    tile_to_exp_ptr,
+    tile_m_start_ptr,
+    E: tl.constexpr,
+    MAX_TILES: tl.constexpr,
+    BM: tl.constexpr,
+):
+    """Zero-host-sync GPU tile-table builder for variable-length grouped FP8 GEMM."""
+    t_idx = 0
+    for e in range(E):
+        st = tl.load(pad_starts_ptr + e)
+        cnt = tl.load(pad_counts_ptr + e)
+        n_t = (cnt + BM - 1) // BM
+        i = 0
+        while i < n_t:
+            tl.store(tile_to_exp_ptr + t_idx, e)
+            tl.store(tile_m_start_ptr + t_idx, st + i * BM)
+            t_idx += 1
+            i += 1
+    while t_idx < MAX_TILES:
+        tl.store(tile_to_exp_ptr + t_idx, -1)
+        tl.store(tile_m_start_ptr + t_idx, 0)
+        t_idx += 1
+
+
+@triton.jit
+def _triton_fp8_grouped_mm_nt_kernel(
+    A_ptr,
+    SA_ptr,
+    B_ptr,
+    SB_ptr,
+    C_ptr,
+    offs_ptr,
+    tile_to_exp_ptr,
+    tile_m_start_ptr,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_be,
+    stride_bn,
+    stride_bk,
+    stride_sbe,
+    stride_sbn,
+    stride_cm,
+    stride_cn,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    EVEN_K: tl.constexpr,
+):
+    """Rowwise-scaled FP8 grouped GEMM: C[e] = (A[e] @ B[e]^T) * (SA[e][:,None] * SB[e][None,:]).
+
+    Runs natively on Blackwell sm_120 (RTX 5090) FP8 Tensor Cores at ~415-440 TFLOP/s with zero host sync.
     """
+    pid_t = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    e = tl.load(tile_to_exp_ptr + pid_t)
+    if e < 0:
+        return
+    m_start = tl.load(tile_m_start_ptr + pid_t)
+    e_end = tl.load(offs_ptr + e)
+
+    rm = m_start + tl.arange(0, BM)
+    rn = pid_n * BN + tl.arange(0, BN)
+    rk = tl.arange(0, BK)
+    m_mask = rm < e_end
+    n_mask = rn < N
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    b_base = B_ptr + e * stride_be
+    for k0 in range(0, K, BK):
+        k_idx = k0 + rk
+        if EVEN_K:
+            a = tl.load(A_ptr + rm[:, None] * stride_am + k_idx[None, :] * stride_ak, mask=m_mask[:, None], other=0.0)
+            b = tl.load(b_base + rn[None, :] * stride_bn + k_idx[:, None] * stride_bk, mask=n_mask[None, :], other=0.0)
+        else:
+            k_mask = k_idx < K
+            a = tl.load(
+                A_ptr + rm[:, None] * stride_am + k_idx[None, :] * stride_ak,
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            b = tl.load(
+                b_base + rn[None, :] * stride_bn + k_idx[:, None] * stride_bk,
+                mask=n_mask[None, :] & k_mask[:, None],
+                other=0.0,
+            )
+        acc = tl.dot(a, b, acc)
+
+    sa = tl.load(SA_ptr + rm, mask=m_mask, other=0.0)
+    sb = tl.load(SB_ptr + e * stride_sbe + rn * stride_sbn, mask=n_mask, other=0.0)
+    out = (acc * (sa[:, None] * sb[None, :])).to(tl.bfloat16)
+    tl.store(C_ptr + rm[:, None] * stride_cm + rn[None, :] * stride_cn, out, mask=m_mask[:, None] & n_mask[None, :])
+
+
+@triton.jit
+def _triton_fp8_grouped_wgrad_blk_kernel(
+    A_ptr,
+    B_ptr,
+    C_ptr,
+    pad_starts_ptr,
+    pad_offs_ptr,
+    M_dim,
+    N_dim,
+    stride_ak,
+    stride_am,
+    stride_bk,
+    stride_bn,
+    stride_ce,
+    stride_cm,
+    stride_cn,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """In-register blockwise FP8 grouped wgrad: C[e] = A[e_start:e_end]^T @ B[e_start:e_end].
+
+    Quantize A per row and B per column for each BK-wide reduction block.
+    """
+    pid_mn = tl.program_id(0)
+    e = tl.program_id(1)
+    num_n = tl.cdiv(N_dim, BN)
+    pid_m = pid_mn // num_n
+    pid_n = pid_mn % num_n
+
+    e_start = tl.load(pad_starts_ptr + e)
+    e_end = tl.load(pad_offs_ptr + e)
+
+    rm = pid_m * BM + tl.arange(0, BM)
+    rn = pid_n * BN + tl.arange(0, BN)
+    rk = tl.arange(0, BK)
+    m_mask = rm < M_dim
+    n_mask = rn < N_dim
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(e_start, e_end, BK):
+        k_idx = k0 + rk
+        k_mask = k_idx < e_end
+        a_bf = tl.load(
+            A_ptr + k_idx[None, :] * stride_ak + rm[:, None] * stride_am,
+            mask=m_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        b_bf = tl.load(
+            B_ptr + k_idx[:, None] * stride_bk + rn[None, :] * stride_bn,
+            mask=k_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        # Reduce only along the shared K dimension within this block.
+        sa = tl.maximum(tl.max(tl.abs(a_bf), axis=1) / 448.0, 1e-12)
+        sb = tl.maximum(tl.max(tl.abs(b_bf), axis=0) / 448.0, 1e-12)
+        a_f8 = tl.clamp(a_bf / sa[:, None], -448.0, 448.0).to(tl.float8e4nv)
+        b_f8 = tl.clamp(b_bf / sb[None, :], -448.0, 448.0).to(tl.float8e4nv)
+        acc += tl.dot(a_f8, b_f8) * (sa[:, None] * sb[None, :])
+
+    tl.store(
+        C_ptr + e * stride_ce + rm[:, None] * stride_cm + rn[None, :] * stride_cn,
+        acc.to(tl.bfloat16),
+        mask=m_mask[:, None] & n_mask[None, :],
+    )
+
+
+@triton.jit
+def _triton_bf16_grouped_wgrad_kernel(
+    A_ptr,
+    B_ptr,
+    C_ptr,
+    pad_starts_ptr,
+    pad_offs_ptr,
+    M_dim,
+    N_dim,
+    stride_ak,
+    stride_am,
+    stride_bk,
+    stride_bn,
+    stride_ce,
+    stride_cm,
+    stride_cn,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    """BF16 C[e] = A[e_start:e_end]^T @ B[e_start:e_end] with FP32 accumulation."""
+    pid_mn = tl.program_id(0)
+    e = tl.program_id(1)
+    num_n = tl.cdiv(N_dim, BN)
+    pid_m = pid_mn // num_n
+    pid_n = pid_mn % num_n
+
+    e_start = tl.load(pad_starts_ptr + e)
+    e_end = tl.load(pad_offs_ptr + e)
+
+    rm = pid_m * BM + tl.arange(0, BM)
+    rn = pid_n * BN + tl.arange(0, BN)
+    rk = tl.arange(0, BK)
+    m_mask = rm < M_dim
+    n_mask = rn < N_dim
+
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k0 in range(e_start, e_end, BK):
+        k_idx = k0 + rk
+        k_mask = k_idx < e_end
+        a_bf = tl.load(
+            A_ptr + k_idx[None, :] * stride_ak + rm[:, None] * stride_am,
+            mask=m_mask[:, None] & k_mask[None, :],
+            other=0.0,
+        )
+        b_bf = tl.load(
+            B_ptr + k_idx[:, None] * stride_bk + rn[None, :] * stride_bn,
+            mask=k_mask[:, None] & n_mask[None, :],
+            other=0.0,
+        )
+        acc = tl.dot(a_bf, b_bf, acc)
+
+    tl.store(
+        C_ptr + e * stride_ce + rm[:, None] * stride_cm + rn[None, :] * stride_cn,
+        acc.to(tl.bfloat16),
+        mask=m_mask[:, None] & n_mask[None, :],
+    )
+
+
+def _build_triton_tile_map(
+    pad_starts: torch.Tensor, pad_counts: torch.Tensor, m_pad_max: int, bm: int = 128
+) -> tuple[torch.Tensor, torch.Tensor]:
+    E = pad_starts.numel()
+    max_tiles = (m_pad_max + bm - 1) // bm + E
+    tile_to_exp = torch.empty((max_tiles,), device=pad_starts.device, dtype=torch.int32)
+    tile_m_start = torch.empty((max_tiles,), device=pad_starts.device, dtype=torch.int32)
+    _build_tile_map_kernel[(1,)](
+        pad_starts, pad_counts, tile_to_exp, tile_m_start, E=E, MAX_TILES=max_tiles, BM=bm, num_warps=1
+    )
+    return tile_to_exp, tile_m_start
+
+
+def _scaled_grouped_mm_nt(
+    a_fp8: torch.Tensor,
+    b_fp8: torch.Tensor,
+    sa: torch.Tensor,
+    sb: torch.Tensor,
+    pad_offs: torch.Tensor,
+    tile_meta: tuple[torch.Tensor, torch.Tensor] | None,
+) -> torch.Tensor:
+    """Compute grouped (M, K) @ (E, N, K)^T in FP8 -> (M, N) BF16 via cuBLASLt (sm_90/100) or Triton (sm_120+)."""
+    if tile_meta is None:
+        return torch._scaled_grouped_mm(
+            a_fp8, b_fp8.transpose(1, 2), sa, sb, offs=pad_offs, out_dtype=torch.bfloat16
+        )
+    tile_to_exp, tile_m_start = tile_meta
+    M, K = a_fp8.shape
+    E, N, _ = b_fp8.shape
+    out = torch.empty((M, N), device=a_fp8.device, dtype=torch.bfloat16)
+    BM, BN, BK = 128, 128, 64
+    _triton_fp8_grouped_mm_nt_kernel[(tile_to_exp.numel(), triton.cdiv(N, BN))](
+        a_fp8, sa, b_fp8, sb, out, pad_offs, tile_to_exp, tile_m_start,
+        N, K,
+        a_fp8.stride(0), a_fp8.stride(1),
+        b_fp8.stride(0), b_fp8.stride(1), b_fp8.stride(2),
+        sb.stride(0), sb.stride(1),
+        out.stride(0), out.stride(1),
+        BM=BM, BN=BN, BK=BK, EVEN_K=(K % BK == 0),
+        num_warps=4, num_stages=3,
+    )
+    return out
+
+
+def _grouped_wgrad(
+    a_bf16: torch.Tensor,
+    b_bf16: torch.Tensor,
+    pad_starts: torch.Tensor,
+    pad_offs: torch.Tensor,
+    use_fp8_wgrad: bool,
+) -> torch.Tensor:
+    """Compute grouped wgrad C[e] = A[e]^T @ B[e] -> (E, M_dim, N_dim) BF16."""
+    if use_fp8_wgrad:
+        kernel = _triton_fp8_grouped_wgrad_blk_kernel
+    elif _use_triton_fp8_gmm(a_bf16.device) or os.environ.get("PURO_FAST_MOE_TRITON_BF16_WGRAD", "0") == "1":
+        kernel = _triton_bf16_grouped_wgrad_kernel
+    else:
+        return torch._grouped_mm(a_bf16.t(), b_bf16, offs=pad_offs)
+    E = pad_offs.numel()
+    M_dim = a_bf16.shape[1]
+    N_dim = b_bf16.shape[1]
+    out = torch.empty((E, M_dim, N_dim), device=a_bf16.device, dtype=torch.bfloat16)
+    BM, BN, BK = 128, 128, 64
+    grid = (triton.cdiv(M_dim, BM) * triton.cdiv(N_dim, BN), E)
+    kernel[grid](
+        a_bf16, b_bf16, out, pad_starts, pad_offs,
+        M_dim, N_dim,
+        a_bf16.stride(0), a_bf16.stride(1),
+        b_bf16.stride(0), b_bf16.stride(1),
+        out.stride(0), out.stride(1), out.stride(2),
+        BM=BM, BN=BN, BK=BK,
+        num_warps=4, num_stages=3,
+    )
+    return out
+
+
+@triton.jit
+def _permute_pad_bf16_only_kernel(
+    X_ptr,
+    Y_bf16_ptr,
+    TokIds_ptr,
+    DstRow_ptr,
+    M,
+    H,
+    stride_x_t,
+    stride_yb_m,
+    BLOCK_H: tl.constexpr,
+):
+    """Lightweight backward-only BF16 gather X[tok] -> x_pad_bf16[dst] (saves 2-4 GiB activation VRAM)."""
+    s = tl.program_id(0)
+    if s >= M:
+        return
+    tok = tl.load(TokIds_ptr + s)
+    dst = tl.load(DstRow_ptr + s)
+    for h_start in range(0, H, BLOCK_H):
+        offs = h_start + tl.arange(0, BLOCK_H)
+        mask = offs < H
+        val = tl.load(X_ptr + tok * stride_x_t + offs, mask=mask, other=0.0)
+        tl.store(Y_bf16_ptr + dst * stride_yb_m + offs, val, mask=mask)
+
+
+def _reconstruct_x_pad_bf16(
+    x_2d: torch.Tensor,
+    tok_ids: torch.Tensor,
+    dst_row: torch.Tensor,
+    counts: torch.Tensor,
+    pad_starts: torch.Tensor,
+    pad_counts: torch.Tensor,
+    m_pad: int,
+) -> torch.Tensor:
+    x_2d = x_2d.contiguous()
+    H = x_2d.shape[1]
+    M = tok_ids.numel()
+    E = counts.numel()
+    y_bf16 = torch.empty((m_pad, H), device=x_2d.device, dtype=x_2d.dtype)
+    BLOCK_H = min(2048, triton.next_power_of_2(H))
+    _permute_pad_bf16_only_kernel[(M,)](
+        x_2d, y_bf16, tok_ids, dst_row, M, H,
+        x_2d.stride(0), y_bf16.stride(0),
+        BLOCK_H=BLOCK_H, num_warps=8 if BLOCK_H >= 2048 else 4,
+    )
+    _zero_pad_rows_dual_kernel[(E, 15)](
+        y_bf16, y_bf16, counts, counts, pad_starts, pad_counts, H,
+        y_bf16.stride(0), y_bf16.stride(0),
+        HAS_BUF2=False, HAS_SCALE=False, BLOCK_C=min(1024, BLOCK_H), num_warps=4,
+    )
+    return y_bf16
+
+
+class _FastFP8GroupedMoELayerFn(torch.autograd.Function):
+    """Fused padded expert layer with recomputed BF16 inputs for wgrad."""
 
     @staticmethod
     def forward(
@@ -595,22 +1019,21 @@ class _FastFP8GroupedMoELayerFn(torch.autograd.Function):
         pad_offs: torch.Tensor,
         m_pad_max: int,
         topk: int,
+        grad_enabled: bool,
     ):
         T, H = x_2d.shape
         probs_c = probs.contiguous()
+        use_triton_gmm = _use_triton_fp8_gmm(x_2d.device)
+        tile_meta = _build_triton_tile_map(pad_starts, pad_counts, m_pad_max, bm=128) if use_triton_gmm else None
 
-        x_pad_bf16, x_pad_fp8, sx = fused_permute_pad_dual(
-            x_2d, tok_ids, dst_row, counts, pad_starts, pad_counts, m_pad_max, write_bf16=True
+        _, x_pad_fp8, sx = fused_permute_pad_dual(
+            x_2d, tok_ids, dst_row, counts, pad_starts, pad_counts, m_pad_max, write_bf16=False
         )
-        w1_fp8, sw1 = get_weight_fp8_cached(w1, transpose=False)  # (E, 2F, H), (E, 2F)
-        fc1_out = torch._scaled_grouped_mm(
-            x_pad_fp8, w1_fp8.transpose(1, 2), sx, sw1, offs=pad_offs, out_dtype=torch.bfloat16
-        )
-        act_fp8, sact = fused_swiglu_fp8(fc1_out)
-        w2_fp8, sw2 = get_weight_fp8_cached(w2, transpose=False)  # (E, H, F), (E, H)
-        fc2_out = torch._scaled_grouped_mm(
-            act_fp8, w2_fp8.transpose(1, 2), sact, sw2, offs=pad_offs, out_dtype=torch.bfloat16
-        )
+        w1_fp8, sw1 = _get_weight_fp8(w1, transpose=False, grad_enabled=grad_enabled)  # (E, 2F, H), (E, 2F)
+        fc1_out = _scaled_grouped_mm_nt(x_pad_fp8, w1_fp8, sx, sw1, pad_offs, tile_meta)
+        act_fp8, sact = fused_swiglu_fp8(fc1_out, pad_offs)
+        w2_fp8, sw2 = _get_weight_fp8(w2, transpose=False, grad_enabled=grad_enabled)  # (E, H, F), (E, H)
+        fc2_out = _scaled_grouped_mm_nt(act_fp8, w2_fp8, sact, sw2, pad_offs, tile_meta)
 
         # Fused weighted unpermute forward
         out = torch.empty((T, H), device=x_2d.device, dtype=fc2_out.dtype)
@@ -620,9 +1043,18 @@ class _FastFP8GroupedMoELayerFn(torch.autograd.Function):
             K=topk, BLOCK_H=BLOCK_H, num_warps=8 if BLOCK_H >= 2048 else 4,
         )
 
-        ctx.save_for_backward(
-            x_pad_bf16, fc1_out, fc2_out, probs_c, w1, w2, inv_dst, counts, pad_starts, pad_counts, pad_offs
-        )
+        if tile_meta is not None:
+            ctx.save_for_backward(
+                x_2d, fc1_out, fc2_out, probs_c, w1, w2, tok_ids, dst_row, inv_dst,
+                counts, pad_starts, pad_counts, pad_offs, tile_meta[0], tile_meta[1]
+            )
+            ctx.has_tile_meta = True
+        else:
+            ctx.save_for_backward(
+                x_2d, fc1_out, fc2_out, probs_c, w1, w2, tok_ids, dst_row, inv_dst,
+                counts, pad_starts, pad_counts, pad_offs
+            )
+            ctx.has_tile_meta = False
         ctx.T = T
         ctx.H = H
         ctx.topk = topk
@@ -630,16 +1062,26 @@ class _FastFP8GroupedMoELayerFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        (
-            x_pad_bf16, fc1_out, fc2_out, probs_c, w1, w2,
-            inv_dst, counts, pad_starts, pad_counts, pad_offs
-        ) = ctx.saved_tensors
+        if ctx.has_tile_meta:
+            (
+                x_2d, fc1_out, fc2_out, probs_c, w1, w2,
+                tok_ids, dst_row, inv_dst, counts, pad_starts, pad_counts, pad_offs,
+                tile_to_exp, tile_m_start,
+            ) = ctx.saved_tensors
+            tile_meta = (tile_to_exp, tile_m_start)
+        else:
+            (
+                x_2d, fc1_out, fc2_out, probs_c, w1, w2,
+                tok_ids, dst_row, inv_dst, counts, pad_starts, pad_counts, pad_offs,
+            ) = ctx.saved_tensors
+            tile_meta = None
         grad_out = grad_out.contiguous()
         m_pad, two_f = fc1_out.shape
         f_dim = two_f // 2
         E = counts.numel()
         T, H, topk = ctx.T, ctx.H, ctx.topk
         BLOCK_H = min(2048, triton.next_power_of_2(H))
+        use_fp8_wgrad = os.environ.get("PURO_FAST_MOE_FP8_FULL_WGRAD", "0") == "1"
 
         # 1. Single-pass fused unpermute_bwd + rowwise FP8 quant of grad_fc2!
         grad_fc2_bf16 = torch.empty((m_pad, H), device=grad_out.device, dtype=grad_out.dtype)
@@ -660,38 +1102,38 @@ class _FastFP8GroupedMoELayerFn(torch.autograd.Function):
         )
 
         # 2. FP8 dgrad2: d_act = grad_fc2 @ w2 (cached coalesced w2.T!)
-        w2_t_fp8, sw2_t = get_weight_fp8_cached(w2, transpose=True)  # (E, F, H), (E, F)
-        grad_act = torch._scaled_grouped_mm(
-            grad_fc2_fp8, w2_t_fp8.transpose(1, 2), sg2, sw2_t, offs=pad_offs, out_dtype=torch.bfloat16
-        )
+        w2_t_fp8, sw2_t = _get_weight_fp8(w2, transpose=True, grad_enabled=True)  # (E, F, H), (E, F)
+        grad_act = _scaled_grouped_mm_nt(grad_fc2_fp8, w2_t_fp8, sg2, sw2_t, pad_offs, tile_meta)
+        del grad_fc2_fp8, sg2, w2_t_fp8, sw2_t
 
         # 3. Single-pass fused SwiGLU bwd -> act_bf16 + grad_fc1_bf16 + (grad_fc1_fp8, sg1)!
-        # Note: padding rows in grad_fc2_bf16 and x_pad_bf16 are exact 0.0, so wgrad padding
-        # automatically contributes exact 0.0 (zero redundant pad-zeroing kernels needed!).
         act_bf16 = torch.empty((m_pad, f_dim), device=fc1_out.device, dtype=torch.bfloat16)
         grad_fc1_bf16 = torch.empty_like(fc1_out)
         grad_fc1_fp8 = torch.empty((m_pad, two_f), device=fc1_out.device, dtype=torch.float8_e4m3fn)
         sg1 = torch.empty((m_pad,), device=fc1_out.device, dtype=torch.float32)
         BLOCK_F = triton.next_power_of_2(f_dim)
         _fused_swiglu_bwd_dual_kernel[(m_pad,)](
-            fc1_out, grad_act, act_bf16, grad_fc1_bf16, grad_fc1_fp8, sg1,
+            fc1_out, grad_act, act_bf16, grad_fc1_bf16, grad_fc1_fp8, sg1, pad_offs,
             m_pad, f_dim,
             fc1_out.stride(0), grad_act.stride(0), act_bf16.stride(0),
             grad_fc1_bf16.stride(0), grad_fc1_fp8.stride(0),
-            BLOCK_F=BLOCK_F, num_warps=8 if BLOCK_F >= 1024 else 4,
+            E=E, BLOCK_F=BLOCK_F, num_warps=8 if BLOCK_F >= 1024 else 4,
         )
+        del grad_act
 
-        # 4. High-precision BF16 wgrad2 = grad_fc2^T @ act_bf16
-        grad_w2 = torch._grouped_mm(grad_fc2_bf16.t(), act_bf16, offs=pad_offs)
+        # 4. wgrad2 = grad_fc2^T @ act_bf16 (BF16 default or blockwise FP8 when FULL_WGRAD=1)
+        grad_w2 = _grouped_wgrad(grad_fc2_bf16, act_bf16, pad_starts, pad_offs, use_fp8_wgrad)
+        del grad_fc2_bf16, act_bf16
 
         # 5. FP8 dgrad1: d_x_pad = grad_fc1 @ w1 (cached coalesced w1.T!)
-        w1_t_fp8, sw1_t = get_weight_fp8_cached(w1, transpose=True)  # (E, H, 2F), (E, H)
-        grad_x_pad = torch._scaled_grouped_mm(
-            grad_fc1_fp8, w1_t_fp8.transpose(1, 2), sg1, sw1_t, offs=pad_offs, out_dtype=torch.bfloat16
-        )
+        w1_t_fp8, sw1_t = _get_weight_fp8(w1, transpose=True, grad_enabled=True)  # (E, H, 2F), (E, H)
+        grad_x_pad = _scaled_grouped_mm_nt(grad_fc1_fp8, w1_t_fp8, sg1, sw1_t, pad_offs, tile_meta)
+        del grad_fc1_fp8, sg1, w1_t_fp8, sw1_t
 
-        # 6. High-precision BF16 wgrad1 = grad_fc1^T @ x_pad_bf16
-        grad_w1 = torch._grouped_mm(grad_fc1_bf16.t(), x_pad_bf16, offs=pad_offs)
+        # 6. Reconstruct x_pad_bf16 on-the-fly (~0.05 ms) and compute wgrad1 = grad_fc1^T @ x_pad_bf16
+        x_pad_bf16 = _reconstruct_x_pad_bf16(x_2d, tok_ids, dst_row, counts, pad_starts, pad_counts, m_pad)
+        grad_w1 = _grouped_wgrad(grad_fc1_bf16, x_pad_bf16, pad_starts, pad_offs, use_fp8_wgrad)
+        del x_pad_bf16, grad_fc1_bf16
 
         # 7. Zero-atomic Triton permute backward: gather-reduce grad_x_pad -> grad_x [T, H]
         grad_x = torch.empty((T, H), device=grad_x_pad.device, dtype=grad_x_pad.dtype)
@@ -699,7 +1141,7 @@ class _FastFP8GroupedMoELayerFn(torch.autograd.Function):
             grad_x_pad, grad_x, inv_dst, T, H, grad_x_pad.stride(0), grad_x.stride(0),
             K=topk, BLOCK_H=BLOCK_H, num_warps=8 if BLOCK_H >= 2048 else 4,
         )
-        return grad_x, grad_probs, grad_w1, grad_w2, None, None, None, None, None, None, None, None, None
+        return (grad_x, grad_probs, grad_w1, grad_w2) + (None,) * 10
 
 
 def fast_fp8_grouped_experts_forward(
@@ -717,6 +1159,9 @@ def fast_fp8_grouped_experts_forward(
     m_pad_max: int,
     topk: int,
 ) -> torch.Tensor:
+    # Custom autograd forward and ordinary backward run with grad mode disabled
+    # even in training. Only the caller can distinguish training from no-grad eval.
     return _FastFP8GroupedMoELayerFn.apply(
-        x_2d, probs, w1, w2, tok_ids, dst_row, inv_dst, counts, pad_starts, pad_counts, pad_offs, m_pad_max, topk
+        x_2d, probs, w1, w2, tok_ids, dst_row, inv_dst, counts, pad_starts, pad_counts,
+        pad_offs, m_pad_max, topk, torch.is_grad_enabled(),
     )

@@ -702,8 +702,37 @@ index 831b5546d..f3f6770e5 100755
          # Final layer norm.
          if self.final_layernorm is not None:
              hidden_states = self.final_layernorm(hidden_states)
+diff --git a/megatron/training/arguments.py b/megatron/training/arguments.py
+index 571ebc095..dbfd99f99 100644
+--- a/megatron/training/arguments.py
++++ b/megatron/training/arguments.py
+@@ -1402,6 +1402,8 @@ def core_transformer_config_from_args(args, config_class=None):
+     kw_args['deallocate_pipeline_outputs'] = True
+     kw_args['pipeline_dtype'] = args.params_dtype
+     kw_args['batch_p2p_comm'] = not args.overlap_p2p_comm
++    if os.environ.get("PURO_NO_BATCH_P2P_SYNC", "0") == "1":
++        kw_args['batch_p2p_sync'] = False
+     kw_args['num_moe_experts'] = args.num_experts
+     kw_args['rotary_interleaved'] = args.rotary_interleaved
+     kw_args['num_layers_in_first_pipeline_stage']= args.decoder_first_pipeline_num_layers
+diff --git a/megatron/training/training.py b/megatron/training/training.py
+index 169fbe215..4f649e8b7 100644
+--- a/megatron/training/training.py
++++ b/megatron/training/training.py
+@@ -1734,6 +1734,10 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
+     if hasattr(optimizer, 'set_diagnostic_context'):
+         optimizer.set_diagnostic_context(iteration + 1, args.diag_interval)
+     update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+-
++    # Avoid importing Triton on jobs that never used FP8 experts.
++    fp8_ops = sys.modules.get("fast_moe.fp8_triton_ops")
++    if fp8_ops is not None:
++        fp8_ops.invalidate_fp8_weight_cache()
++
+     # get max attention logit for logging and run clip_qk()
+     # Part of MuonClip Optimizer step
 diff --git a/pretrain_gpt.py b/pretrain_gpt.py
-index bdc2b417e..1eb43d9b1 100644
+index bdc2b417e..83cf19598 100644
 --- a/pretrain_gpt.py
 +++ b/pretrain_gpt.py
 @@ -6,6 +6,7 @@
@@ -730,7 +759,7 @@ index bdc2b417e..1eb43d9b1 100644
      )
      return (
          needs_model_input
-@@ -380,6 +383,118 @@ class CustomGPTDataset:
+@@ -380,6 +383,164 @@ class CustomGPTDataset:
          )
  
          self.cur_file_idx = -1
@@ -738,21 +767,67 @@ index bdc2b417e..1eb43d9b1 100644
 +        self._regmix_cache = OrderedDict()
 +        self._regmix_cache_max = int(os.environ.get("PURO_REGMIX_LRU", "96"))
 +        _regmix_path = os.environ.get("PURO_REGMIX_ORDER_NPY", "").strip()
-+        if _regmix_path and type(self) is CustomGPTDataset and os.path.exists(_regmix_path):
-+            self._regmix_order = np.load(_regmix_path, mmap_mode='r')
-+            assert self._regmix_order.ndim == 2 and self._regmix_order.shape[1] == 2, (
-+                f"Expected [N, 2] int32 (shard_idx, local_row) in {_regmix_path}, got {self._regmix_order.shape}"
-+            )
++        if _regmix_path and type(self) is CustomGPTDataset:
++            self._regmix_allow_wrap = os.environ.get("PURO_REGMIX_ALLOW_WRAP", "0") == "1"
++            if self._regmix_cache_max < 1 or len(self.file_list) != len(self.file_len_list):
++                raise ValueError("RegMix requires a positive LRU size and one length per shard")
++            _exp_manifest = os.environ.get("PURO_REGMIX_MANIFEST_SHA256", "").strip()
++            if _exp_manifest:
++                import hashlib as _hashlib, json as _json
++                _got_manifest = _hashlib.sha256(
++                    _json.dumps(
++                        list(zip(self.file_list, [int(x) for x in self.file_len_list])),
++                        separators=(",", ":"),
++                        ensure_ascii=False,
++                    ).encode("utf-8")
++                ).hexdigest()
++                if _got_manifest != _exp_manifest:
++                    raise ValueError(
++                        f"Dataset manifest SHA-256 mismatch: expected {_exp_manifest}, got {_got_manifest}"
++                    )
++            order = np.load(_regmix_path, mmap_mode="r", allow_pickle=False)
++            if (not isinstance(order, np.ndarray) or order.dtype != np.int32
++                    or order.ndim != 2 or order.shape[1] != 2 or not len(order)):
++                raise ValueError(f"Expected nonempty [N, 2] int32 RegMix order in {_regmix_path}")
++            _req_samples = 0
++            _req_env = os.environ.get("PURO_REGMIX_REQUIRED_SAMPLES", "").strip()
++            if _req_env:
++                _req_samples = int(_req_env)
++            else:
++                try:
++                    _args = get_args()
++                    _ts = int(getattr(_args, "train_samples", 0) or 0)
++                    _ptis = getattr(_args, "phase_transition_iterations", None) or []
++                    _gbs = int(getattr(_args, "global_batch_size", 0) or 0)
++                    if _ts > 0:
++                        if _ptis and _gbs > 0:
++                            _req_samples = max(0, _ts - max(int(t) for t in _ptis) * _gbs)
++                        else:
++                            _req_samples = max(0, _ts - self.sample_index_offset)
++                except Exception:
++                    pass
++            if _req_samples > len(order) and not self._regmix_allow_wrap:
++                raise ValueError(f"RegMix order has {len(order)} rows for {_req_samples} requested samples")
++            lengths = np.asarray(self.file_len_list, dtype=np.int64)
++            for start in range(0, len(order), 1_000_000):
++                shards, rows = order[start : start + 1_000_000].T
++                if np.any(shards < 0) or np.any(shards >= len(lengths)):
++                    raise ValueError(f"Out-of-bounds RegMix shard index in {_regmix_path}")
++                if np.any(rows < 0) or np.any(rows >= lengths[shards]):
++                    raise ValueError(f"Out-of-bounds RegMix local row in {_regmix_path}")
++            self._regmix_order = order
++            if not self._regmix_allow_wrap:
++                self.size = len(order)
 +            print_rank_0(
 +                f"=== {self.__class__.__name__} PURO_REGMIX_ORDER_NPY active: {_regmix_path} "
-+                f"(rows={len(self._regmix_order):,}, lru={self._regmix_cache_max}) ==="
++                f"(rows={len(order):,}, req={_req_samples:,}, lru={self._regmix_cache_max}, wrap={self._regmix_allow_wrap}) ==="
 +            )
 +        self.stripe_width = int(os.environ.get("PURO_STRIPE_SHUFFLE", "0"))
 +        self.stripe_seed = int(os.environ.get("PURO_STRIPE_SEED", "42"))
 +        self._stripe_cur_group = -1
 +        self._stripe_mmaps = []
 +        self._stripe_lens = []
-+        if self.stripe_width > 0 and len(self.file_list) > 1:
++        if self._regmix_order is None and self.stripe_width > 0 and len(self.file_list) > 1:
 +            rng = np.random.RandomState(self.stripe_seed)
 +            n_files = len(self.file_list)
 +            perm = rng.permutation(n_files)
@@ -849,7 +924,16 @@ index bdc2b417e..1eb43d9b1 100644
  
      def __len__(self):
          return self.size
-@@ -390,7 +505,54 @@ class CustomGPTDataset:
+@@ -387,10 +548,63 @@ class CustomGPTDataset:
+     def _logical_to_real_idx(self, idx):
+         idx = int(idx)
++        if self._regmix_order is not None:
++            if self._regmix_allow_wrap:
++                return idx % len(self._regmix_order)
++            if not 0 <= idx < len(self._regmix_order):
++                raise ValueError(f"RegMix phase-local index {idx} outside order of length {len(self._regmix_order)}")
++            return idx
+         if self.sample_index_offset > 0 and idx >= self.sample_index_offset:
              idx -= self.sample_index_offset
          return idx % self.real_size
  
@@ -887,7 +971,7 @@ index bdc2b417e..1eb43d9b1 100644
 +
      def _get_sequential_sample(self, idx):
 +        if self._regmix_order is not None:
-+            ridx = self._logical_to_real_idx(idx) % len(self._regmix_order)
++            ridx = self._logical_to_real_idx(idx)
 +            s_idx = int(self._regmix_order[ridx, 0])
 +            l_row = int(self._regmix_order[ridx, 1])
 +            arr = self._regmix_cache.get(s_idx)
@@ -904,3 +988,222 @@ index bdc2b417e..1eb43d9b1 100644
          logical_idx = idx
          idx = self._logical_to_real_idx(idx)
          new_cur_file_idx = self.cur_file_idx
+diff --git a/megatron/core/distributed/param_and_grad_buffer.py b/megatron/core/distributed/param_and_grad_buffer.py
+--- a/megatron/core/distributed/param_and_grad_buffer.py
++++ b/megatron/core/distributed/param_and_grad_buffer.py
+@@ -3,7 +3,9 @@
+ import functools
+ import logging
+ import math
++import os
+ import warnings
++from collections import deque
+ from contextlib import nullcontext
+ from enum import Enum
+ from functools import partial
+@@ -30,6 +32,8 @@
+ from .reduce_scatter_with_fp32_accumulation import reduce_scatter_with_fp32_accumulation
+ 
+ logger = logging.getLogger(__name__)
++_PURO_BF16_COMM_LOGGED = False
++_PURO_BF16_INFLIGHT = {}
+ 
+ try:
+     if is_torch_min_version("1.13.0"):
+@@ -117,6 +121,7 @@
+         self.layerwise_param_flat_sizes = None
+         self.layerwise_gather_list = None
+         self._layerwise_src_buffer = None
++        self._puro_bf16_comm_buf = None
+ 
+     def set_layerwise_params_list(
+         self,
+@@ -312,6 +317,8 @@
+         self.param_gather_handle = None
+         self.param_gather_dispatched = False
+         self.grad_reduce_handle = None
++        self._puro_bf16_early_finished = False
++        self._puro_bf16_comm_group_key = None
+ 
+         # Each time a local shard is created from bucket.param_data or bucket.grad_data, it
+         # introduces some CPU overheads. We use these two lists to cache the created local
+@@ -332,6 +339,30 @@
+             self.is_first_batch = False
+         self.per_param_grad_ready_counts = {}
+         self.is_last_microbatch = True
++        assert self.grad_reduce_handle is None and not self._puro_bf16_early_finished, (
++            "BucketGroup.reset() called with unfinished grad_reduce_handle or BF16 comm state"
++        )
++
++    def _puro_drain_bf16_comm(self, early: bool = False):
++        assert self.grad_reduce_handle is not None, (
++            "Expected pending grad_reduce_handle when draining BF16 comm buffer"
++        )
++        self.grad_reduce_handle.wait()
++        self.grad_reduce_handle = None
++        group_key = self._puro_bf16_comm_group_key
++        if group_key is not None and group_key in _PURO_BF16_INFLIGHT:
++            try:
++                _PURO_BF16_INFLIGHT[group_key].remove(self)
++            except ValueError:
++                pass
++        self._puro_bf16_comm_group_key = None
++        for bucket in self.buckets:
++            comm_buf = getattr(bucket, "_puro_bf16_comm_buf", None)
++            if comm_buf is not None:
++                bucket.grad_data.copy_(comm_buf)
++                bucket._puro_bf16_comm_buf = None
++        if early:
++            self._puro_bf16_early_finished = True
+ 
+     def check_grads(self, check_for_nan_or_inf, check_for_large):
+         """
+@@ -586,14 +617,14 @@
+         When ddp_config.overlap_grad_reduce is set to True, dispatches an asynchronous
+         communication call. When ddp_config.overlap_grad_reduce is set to False, makes
+         synchronous call.
+         """
+-        if self.is_first_batch and self.grad_reduce_handle is not None:
++        if self.is_first_batch and (self.grad_reduce_handle is not None or self._puro_bf16_early_finished):
+             # Make this start_grad_sync call a no-op if in first batch and collective has
+             # already been dispatched.
+             return
+ 
+         assert (
+-            self.grad_reduce_handle is None
++            self.grad_reduce_handle is None and not self._puro_bf16_early_finished
+         ), "Should not have multiple communication calls outstanding at once"
+ 
+         if self.ddp_config.check_for_nan_in_grad or self.ddp_config.check_for_large_grads:
+@@ -646,6 +677,46 @@
+ 
+         # Coalesce communication kernels across buckets in the bucket group.
+         grad_reduce_handle = None
++        use_bf16_comm_allreduce = (
++            os.environ.get("PURO_BF16_COMM_ALLREDUCE", "0") == "1"
++            and self.ddp_config.num_distributed_optimizer_instances == 1
++            and (not self.ddp_config.use_distributed_optimizer or force_all_reduce)
++            and torch.distributed.get_world_size(communication_group) > 1
++        )
++        _bf16_comm_group_key = id(communication_group)
++        if use_bf16_comm_allreduce:
++            _max_inflight_raw = os.environ.get("PURO_BF16_COMM_MAX_INFLIGHT", "2").strip()
++            if not _max_inflight_raw.isdigit() or int(_max_inflight_raw) < 1:
++                raise ValueError(
++                    f"PURO_BF16_COMM_MAX_INFLIGHT must be a positive integer (got {_max_inflight_raw!r})"
++                )
++            _max_inflight = int(_max_inflight_raw)
++            _inflight_q = _PURO_BF16_INFLIGHT.setdefault(_bf16_comm_group_key, deque())
++            _drain_target = (_max_inflight - 1) if async_op else 0
++            while len(_inflight_q) > _drain_target:
++                _prev_group = _inflight_q.popleft()
++                _prev_group._puro_drain_bf16_comm(early=True)
++            _bf16_comm_elems = 0
++            for bucket in self.buckets:
++                if bucket.grad_data.dtype == torch.bfloat16:
++                    raise RuntimeError(
++                        "PURO_BF16_COMM_ALLREDUCE=1 requires FP32 local main_grad accumulation "
++                        "(--accumulate-allreduce-grads-in-fp32); found BF16 bucket.grad_data"
++                    )
++                if bucket.grad_data.dtype == torch.float32:
++                    bucket._puro_bf16_comm_buf = bucket.grad_data.to(torch.bfloat16)
++                    _bf16_comm_elems += bucket.grad_data.numel()
++                else:
++                    bucket._puro_bf16_comm_buf = None
++            global _PURO_BF16_COMM_LOGGED
++            if not _PURO_BF16_COMM_LOGGED and torch.distributed.get_rank() == 0:
++                _PURO_BF16_COMM_LOGGED = True
++                print(
++                    "[PURO_BF16_COMM_ALLREDUCE] Active: FP32 local main_grad accum -> "
++                    f"BF16 wire all_reduce (dp={torch.distributed.get_world_size(communication_group)}, "
++                    f"max_inflight={_max_inflight}, first_group_elems={_bf16_comm_elems:,})",
++                    flush=True,
++                )
+         with stream_context, _coalescing_manager(communication_group, async_ops=async_op) as cm:
+             for idx, bucket in enumerate(self.buckets):
+                 if self.ddp_config.use_distributed_optimizer and not force_all_reduce:
+@@ -668,8 +739,14 @@
+                         logger.info(
+                             f"Performing reduction using all_reduce because {force_all_reduce=}"
+                         )
++                    comm_tensor = (
++                        bucket._puro_bf16_comm_buf
++                        if use_bf16_comm_allreduce
++                        and getattr(bucket, "_puro_bf16_comm_buf", None) is not None
++                        else bucket.grad_data
++                    )
+                     torch.distributed.all_reduce(
+-                        bucket.grad_data, op=reduce_op, group=communication_group, async_op=async_op
++                        comm_tensor, op=reduce_op, group=communication_group, async_op=async_op
+                     )
+ 
+         # With multiple DistOpt instances, we need to all-reduce across instances.
+@@ -714,12 +791,21 @@
+                 self.grad_reduce_handle = grad_reduce_handle
+             else:
+                 self.grad_reduce_handle = cm
++            if use_bf16_comm_allreduce:
++                self._puro_bf16_comm_group_key = _bf16_comm_group_key
++                _PURO_BF16_INFLIGHT.setdefault(_bf16_comm_group_key, deque()).append(self)
+         else:
+             # When using `_coalescing_manager`, even if a synchronous op (async_op=False) is used,
+             # `cm` is not None, which is different from when `_coalescing_manager` is not used in
+             # which case the torch.distributed._reduce_scatter_base() will return None. In order to
+             # maintain consistency with prior code, we need to manually set communication handle to
+             # None.
+             self.grad_reduce_handle = None
++            if use_bf16_comm_allreduce:
++                for bucket in self.buckets:
++                    comm_buf = getattr(bucket, "_puro_bf16_comm_buf", None)
++                    if comm_buf is not None:
++                        bucket.grad_data.copy_(comm_buf)
++                        bucket._puro_bf16_comm_buf = None
+ 
+     def finish_grad_sync(self, force_all_reduce: Optional[bool] = False):
+@@ -731,6 +817,12 @@
+         makes synchronous call.
+         """
+         self.param_gather_dispatched = False
++        if self._puro_bf16_early_finished:
++            assert self.grad_reduce_handle is None, (
++                "Early-finished BF16 comm bucket still has a pending grad_reduce_handle"
++            )
++            self._puro_bf16_early_finished = False
++            return
+         # If overlap_grad_reduce is False, start (and finish) synchronous communication call here.
+         if not self.ddp_config.overlap_grad_reduce:
+             self.start_grad_sync(force_all_reduce=force_all_reduce)
+@@ -751,6 +843,18 @@
+         )
+         self.grad_reduce_handle.wait()
+         self.grad_reduce_handle = None
++        group_key = self._puro_bf16_comm_group_key
++        if group_key is not None and group_key in _PURO_BF16_INFLIGHT:
++            try:
++                _PURO_BF16_INFLIGHT[group_key].remove(self)
++            except ValueError:
++                pass
++        self._puro_bf16_comm_group_key = None
++        for bucket in self.buckets:
++            comm_buf = getattr(bucket, "_puro_bf16_comm_buf", None)
++            if comm_buf is not None:
++                bucket.grad_data.copy_(comm_buf)
++                bucket._puro_bf16_comm_buf = None
+ 
+     def free_overlap_buffers(self):
+         """Free GPU buffers used by overlap param gather.
+@@ -763,9 +867,14 @@
+         if self.param_gather_handle is not None:
+             self.param_gather_handle.wait()
+             self.param_gather_handle = None
++        assert self.grad_reduce_handle is None and not self._puro_bf16_early_finished, (
++            "free_overlap_buffers() called while grad_reduce_handle or BF16 comm state is still pending; "
++            "call finish_grad_sync() first so BF16 reduced grads are copied back to FP32"
++        )
+         for bucket in self.buckets:
+             bucket.layerwise_gather_list = None
+             bucket._layerwise_src_buffer = None
++            bucket._puro_bf16_comm_buf = None
+ 
+     def register_grad_ready(
+         self, param: torch.nn.Parameter, force_all_reduce: Optional[bool] = False

@@ -25,15 +25,18 @@ MICRO_BATCH=${MICRO_BATCH:-2}
 GLOBAL_BATCH=${GLOBAL_BATCH:-64}
 TRAIN_SAMPLES=${TRAIN_SAMPLES:?number of sequences to train on}
 WARMUP_SAMPLES=${WARMUP_SAMPLES:-$((GLOBAL_BATCH * 100))}
+LR_POWER_DECAY_SAMPLES=${LR_POWER_DECAY_SAMPLES:-$WARMUP_SAMPLES}
 LR=${LR:-0.005}
 MIN_LR=${MIN_LR:-0.0005}
 LR_DECAY_STYLE=${LR_DECAY_STYLE:-power}  # power | linear | cosine
-PRECISION=${PRECISION:-bf16}         # bf16 | fp8
+PRECISION=${PRECISION:-bf16}         # bf16 | fp8 | nvfp4
 OPTIMIZER=${OPTIMIZER:-muon_hyperball}  # muon_hyperball | adam
 FAST_MOE=${FAST_MOE:-0}              # 1 enables single-kernel torch._grouped_mm + batched 3D MuonH
 STRIPE_SHUFFLE=${STRIPE_SHUFFLE:-0}  # e.g. 128 enables zero-copy domain-mixed stripe shuffling
 export PURO_FAST_MOE="$FAST_MOE"
 export PURO_STRIPE_SHUFFLE="$STRIPE_SHUFFLE"
+export PURO_NO_BATCH_P2P_SYNC="${PURO_NO_BATCH_P2P_SYNC:-0}"
+export PURO_BF16_COMM_ALLREDUCE="${PURO_BF16_COMM_ALLREDUCE:-0}"
 export PYTHONPATH="${PURO_PROJECT_ROOT:-$HOME/projects/puro}:${PYTHONPATH:-}"
 NGPU=${NGPU:-1}
 MASTER_PORT=${MASTER_PORT:-29500}
@@ -41,6 +44,13 @@ EVAL_INTERVAL=${EVAL_INTERVAL:-200}
 EVAL_ITERS=${EVAL_ITERS:-5}
 SAVE_INTERVAL=${SAVE_INTERVAL:-1000000}
 NO_SAVE=${NO_SAVE:-0}
+CKPT_FORMAT=${CKPT_FORMAT:-torch_dist}
+LAYERWISE_MEM_BALANCE=${LAYERWISE_MEM_BALANCE:-1}
+OVERLAP_PARAM_GATHER=${OVERLAP_PARAM_GATHER:-1}
+MANUAL_GC=${MANUAL_GC:-1}
+RERUN_MODE=${RERUN_MODE-skip}
+NUM_WORKERS=${NUM_WORKERS:-0}
+USE_MMAP_BIN_FILES=${USE_MMAP_BIN_FILES:-0}
 
 mkdir -p "$RUN_DIR/ckpt" "$RUN_DIR/tb" "$RUN_DIR/data_cache"
 
@@ -86,16 +96,25 @@ optimizer_args=(
   --cross-entropy-loss-fusion
   --cross-entropy-fusion-impl te
   --calculate-per-token-loss
-  --manual-gc
-  --rerun-mode skip
   --use-distributed-optimizer
-  --layerwise-optimizer-memory-balance
   --overlap-grad-reduce
-  --overlap-param-gather
   --tensor-model-parallel-size "${TP_SIZE:-1}"
   --pipeline-model-parallel-size "${PP_SIZE:-1}"
   --context-parallel-size 1
 )
+
+if [[ $LAYERWISE_MEM_BALANCE == 1 ]]; then
+  optimizer_args+=(--layerwise-optimizer-memory-balance)
+fi
+if [[ $OVERLAP_PARAM_GATHER == 1 ]]; then
+  optimizer_args+=(--overlap-param-gather)
+fi
+if [[ $MANUAL_GC == 1 ]]; then
+  optimizer_args+=(--manual-gc)
+fi
+if [[ -n $RERUN_MODE ]]; then
+  optimizer_args+=(--rerun-mode "$RERUN_MODE")
+fi
 
 if [[ $OPTIMIZER == muon_hyperball ]]; then
   optimizer_args+=(
@@ -109,8 +128,16 @@ if [[ $OPTIMIZER == muon_hyperball ]]; then
   )
 fi
 
-if [[ $PRECISION == fp8 ]]; then
+if [[ $PRECISION == bf16 ]]; then
+  :
+elif [[ $PRECISION == fp8 ]]; then
   optimizer_args+=(--fp8-format e4m3 --fp8-recipe blockwise)
+elif [[ $PRECISION == nvfp4 ]]; then
+  export NVTE_NVFP4_4OVER6="${NVTE_NVFP4_4OVER6:-none}"
+  optimizer_args+=(--fp4-format e2m1 --fp4-recipe nvfp4)
+else
+  echo "[run_proxy] Unsupported PRECISION=$PRECISION (expected bf16, fp8, or nvfp4)" >&2
+  exit 2
 fi
 
 # The fused gradient accumulation for the output layer needs NVIDIA Apex's CUDA
@@ -127,9 +154,11 @@ data_args=(
   --data-cache-path "$RUN_DIR/data_cache"
   --tiktoken-pattern v2
   --eos-token-id 151645
-  --no-mmap-bin-files
-  --num-workers 0
+  --num-workers "$NUM_WORKERS"
 )
+if [[ $USE_MMAP_BIN_FILES == 0 ]]; then
+  data_args+=(--no-mmap-bin-files)
+fi
 
 schedule_args=(
   --train-samples "$TRAIN_SAMPLES"
@@ -140,7 +169,7 @@ schedule_args=(
 )
 if [[ $LR_DECAY_STYLE == power ]]; then
   schedule_args+=(
-    --lr-power-decay-samples "$WARMUP_SAMPLES"
+    --lr-power-decay-samples "$LR_POWER_DECAY_SAMPLES"
     --lr-power-exponent 0.5
   )
 fi
@@ -152,7 +181,7 @@ runtime_args=(
   --eval-interval "$EVAL_INTERVAL"
   --log-throughput
   --timing-log-level 0
-  --ckpt-format torch_dist
+  --ckpt-format "$CKPT_FORMAT"
   --distributed-timeout-minutes 60
   --tensorboard-dir "$RUN_DIR/tb"
   --diag-interval 100
