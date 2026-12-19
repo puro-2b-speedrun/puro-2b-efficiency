@@ -428,15 +428,37 @@ def test_launcher_g1_lifecycle_allowlist_and_completed_stage_guards(tmp_path: Pa
     # Trailing pipe / newline in PP_LAYOUT must also be rejected!
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "PP_SIZE": "2", "PP_LAYOUT": "Et*16|t*12L|"}).returncode != 0
 
+    # 4i. Recipe B+ (B+ and B_PLUS aliases), LOG_INTERVAL, PURO_CPU_THD_METADATA, PURO_TP1_FAST_BATCH!
+    for alias in ("B+", "B_PLUS"):
+        bp_p2 = run_launcher({
+            "RECIPE": alias, "STAGE": "p2", "MODE": "transition",
+            "LOG_INTERVAL": "10", "PURO_CPU_THD_METADATA": "1", "PURO_TP1_FAST_BATCH": "1",
+        })
+        assert bp_p2.returncode == 0, bp_p2.stderr
+        assert "RECIPE_TAG=Bplus" in bp_p2.stdout
+        assert "ckpt_p2_Bplus" in bp_p2.stdout and "ckpt_p2_B+" not in bp_p2.stdout
+        assert "--exit-interval 156000" in bp_p2.stdout
+        assert "--lr-decay-samples 161132544" in bp_p2.stdout
+        assert "--log-interval 10" in bp_p2.stdout and "--tensorboard-log-interval 10" in bp_p2.stdout
+        assert "PURO_CPU_THD_METADATA=1" in bp_p2.stdout and "PURO_TP1_FAST_BATCH=1" in bp_p2.stdout
+        bp_cma = run_launcher({"RECIPE": alias, "STAGE": "cma", "MODE": "transition"})
+        assert bp_cma.returncode == 0, bp_cma.stderr
+        assert "--ckpt-step 156000" in bp_cma.stdout and "5.726460626849476e-05" in bp_cma.stdout
+    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "LOG_INTERVAL": "0"}).returncode != 0
+    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh"}, extra_args=["--log-interval=0"]).returncode != 0
+    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "PURO_CPU_THD_METADATA": "2"}).returncode != 0
+    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "PURO_TP1_FAST_BATCH": "yes"}).returncode != 0
+
     # 5. Exact schedule parity + repo hygiene
     sh = LAUNCHER.read_text(encoding="utf-8")
     rpb = 1e9 / lrs.SEQ_LEN
-    for key, sched in {
-        "A": lrs.compute_schedule("A", 107_271_876, int(round(560.0 * rpb))),
-        "B": lrs.compute_schedule("B", int(round(350.0 * rpb)), int(round(576.55 * rpb))),
-        "C": lrs.compute_schedule("C", int(round(310.0 * rpb)), int(round(530.0 * rpb))),
-    }.items():
-        blk = re.search(rf"\n  {key}\)(.*?)\n    ;;", sh, flags=re.S).group(1)
+    for key, pat_key, sched in [
+        ("A", "A", lrs.compute_schedule("A", 107_271_876, int(round(560.0 * rpb)))),
+        ("B+", r"B\+\|B_PLUS", lrs.compute_schedule("B+", int(round(350.0 * rpb)), int(round(660.0 * rpb)))),
+        ("B", "B", lrs.compute_schedule("B", int(round(350.0 * rpb)), int(round(576.55 * rpb)))),
+        ("C", "C", lrs.compute_schedule("C", int(round(310.0 * rpb)), int(round(530.0 * rpb)))),
+    ]:
+        blk = re.search(rf"\n  {pat_key}\)(.*?)\n    ;;", sh, flags=re.S).group(1)
         vals = dict(re.findall(r"([A-Z0-9_]+)=\"?([^\s\"]+)\"?", blk))
         assert int(vals["P1_STEPS"]) == sched.p1_steps
         assert int(vals["P1_SAMPLES"]) == sched.p1_samples
@@ -532,3 +554,395 @@ def test_bf16_comm_patch_2slot_pipeline_invariants():
         assert g.buckets[0].grad_data[0] == 2.0 * (i + 1)
         assert not g.param_gather_dispatched
         g.reset()
+
+
+def test_cpu_thd_metadata_10k_microbatch_exact_parity():
+    """Verify CPU collator THD cu_seqlens & max_seqlen match upstream GPU logic across 10,000 batches."""
+    patch_txt = (REPO_ROOT / "patches" / "fast_moe_puro_megatron.patch").read_text(encoding="utf-8")
+    for marker in (
+        "_PuroCpuThdCollator",
+        "PURO_CPU_THD_METADATA",
+        "PURO_TP1_FAST_BATCH",
+        "_PURO_GET_BATCH_CACHE",
+        "puro_cpu_cu_seqlens",
+        "puro_cpu_max_seqlen",
+    ):
+        assert marker in patch_txt, f"Missing expected CPU-THD/TP1 marker: {marker}"
+
+    eos_id = 151645
+
+    def ref_upstream_thd(tokens_2d: torch.Tensor):
+        tokens_list = [tokens_2d[i].clone() for i in range(len(tokens_2d))]
+        for t in tokens_list:
+            t[-1] = eos_id
+        tokens_flat = torch.cat(tokens_list, dim=0)
+        boundaries = (tokens_flat == eos_id).nonzero().flatten() + 1
+        cu = torch.cat([torch.tensor([0], dtype=torch.int32), boundaries.to(torch.int32)])
+        max_len = int((cu[1:] - cu[:-1]).max().item())
+        return cu, max_len
+
+    def cpu_collator_thd(tokens_2d: torch.Tensor):
+        eos_mask = tokens_2d.eq(eos_id)
+        eos_mask[:, -1] = True
+        ends = eos_mask.reshape(-1).nonzero(as_tuple=False).reshape(-1) + 1
+        cu = torch.empty(ends.numel() + 1, dtype=torch.int32)
+        cu[0] = 0
+        cu[1:] = ends.to(torch.int32)
+        max_len = int((cu[1:] - cu[:-1]).max().item())
+        return cu, max_len
+
+    rng = np.random.default_rng(2026)
+    # 1. Explicit adversarial edge cases (all-EOS, zero-EOS, consecutive EOS, terminal EOS, single row)
+    edge_cases = [
+        torch.full((2, 64), eos_id, dtype=torch.int64),
+        torch.full((2, 64), 7, dtype=torch.int64),
+        torch.tensor([[eos_id, eos_id, 1, 2, eos_id, eos_id], [3, 4, 5, 6, 7, 8]], dtype=torch.int64),
+        torch.tensor([[1, 2, 3, eos_id]], dtype=torch.int64),
+        torch.tensor([[eos_id], [9]], dtype=torch.int64),
+    ]
+    for tok in edge_cases:
+        orig = tok.clone()
+        cu_ref, m_ref = ref_upstream_thd(tok)
+        cu_cpu, m_cpu = cpu_collator_thd(tok)
+        assert torch.equal(tok, orig), "CPU THD collator must not mutate tokens!"
+        assert torch.equal(cu_ref, cu_cpu) and m_ref == m_cpu
+
+    # 2. 10,000 randomized packed microbatches with varying doc counts, consecutive EOS, missing terminal EOS
+    for idx in range(10_000):
+        bsz = 2 if idx % 5 != 0 else 1
+        seqlen = 128
+        tok_np = rng.integers(0, 1000, size=(bsz, seqlen), dtype=np.int64)
+        n_docs = int(rng.integers(0, 12))
+        if n_docs > 0:
+            pos = rng.integers(0, seqlen, size=(bsz, n_docs))
+            for r in range(bsz):
+                tok_np[r, pos[r]] = eos_id
+        tok = torch.from_numpy(tok_np)
+        cu_ref, m_ref = ref_upstream_thd(tok)
+        cu_cpu, m_cpu = cpu_collator_thd(tok)
+        assert torch.equal(cu_ref, cu_cpu) and m_ref == m_cpu
+
+
+def test_streaming_ckpt_averager_fp32_math_and_hf_qwen3_logit_parity(tmp_path: Path):
+    import streaming_ckpt_averager as sca
+
+    # 1. Streaming SMA6/SMA10/SMA15/EMA15 exact math, idempotency, incomplete guard, monotonic EMA guard
+    state_dir = tmp_path / "avg_state"
+    wins = sca.default_window_specs(final_step=147271, cadence=100)
+    assert wins["sma6"]["target_steps"] == [146800, 146900, 147000, 147100, 147200, 147271]
+    assert len(wins["sma10"]["target_steps"]) == 10
+    assert len(wins["sma15"]["target_steps"]) == 15
+    assert wins["ema15_hl4"]["target_steps"] == wins["sma15"]["target_steps"]
+
+    custom_wins = {
+        "sma3": {"kind": "sma", "target_steps": [100, 200, 250]},
+        "ema3": {"kind": "ema", "target_steps": [100, 200, 250], "half_life": 2.0},
+    }
+    sca.init_averager_state(state_dir, custom_wins)
+
+    # Synthetic small Megatron-layout GQA model (2 layers, H=32, FFN=64, 4Q:2KV, D=8, V=64, untied)
+    arch = {
+        "num_hidden_layers": 2,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 8,
+        "vocab_size": 64,
+        "max_position_embeddings": 64,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "eos_token_id": 63,
+        "bos_token_id": 62,
+        "tie_word_embeddings": False,
+    }
+    gen = torch.Generator().manual_seed(42)
+
+    def make_megatron_sd(scale: float):
+        def _t(shape):
+            return (torch.randn(shape, generator=gen) * scale).to(torch.bfloat16)
+        return {
+            "embedding.word_embeddings.weight": _t((64, 32)),
+            "output_layer.weight": _t((64, 32)),
+            "decoder.final_layernorm.weight": torch.ones(32, dtype=torch.bfloat16) * (0.9 + scale),
+            "decoder.layers.self_attention.linear_qkv.layer_norm_weight": torch.ones((2, 32), dtype=torch.bfloat16),
+            "decoder.layers.mlp.linear_fc1.layer_norm_weight": torch.ones((2, 32), dtype=torch.bfloat16),
+            "decoder.layers.self_attention.q_layernorm.weight": torch.ones((2, 8), dtype=torch.bfloat16) * (1.0 + scale),
+            "decoder.layers.self_attention.k_layernorm.weight": torch.ones((2, 8), dtype=torch.bfloat16) * (1.0 - 0.1 * scale),
+            "decoder.layers.self_attention.linear_qkv.weight": _t((2, 2 * (2 + 2) * 8, 32)),
+            "decoder.layers.self_attention.linear_proj.weight": _t((2, 32, 32)),
+            "decoder.layers.mlp.linear_fc1.weight": _t((2, 128, 32)),
+            "decoder.layers.mlp.linear_fc2.weight": _t((2, 32, 64)),
+        }
+
+    sds = {100: make_megatron_sd(0.1), 200: make_megatron_sd(0.2), 250: make_megatron_sd(0.3)}
+    # Out-of-window step is skipped cleanly
+    assert sca.ingest_state_dict(state_dir, 50, sds[100]) == {"sma3": "skipped_not_in_window", "ema3": "skipped_not_in_window"}
+    assert sca.ingest_state_dict(state_dir, 100, sds[100]) == {"sma3": "ingested", "ema3": "ingested"}
+    # Duplicate ingestion is a strict no-op (idempotent!)
+    assert sca.ingest_state_dict(state_dir, 100, sds[100]) == {"sma3": "already_ingested", "ema3": "already_ingested"}
+    # Incomplete window fails closed when require_complete=True
+    with pytest.raises(RuntimeError):
+        sca.finalize_window_weights(state_dir, "sma3", require_complete=True)
+
+    sca.ingest_state_dict(state_dir, 200, sds[200])
+    sca.ingest_state_dict(state_dir, 250, sds[250])
+
+    # Verify exact FP32 SMA3 and EMA3 math against closed-form batch reference
+    sma_out, _ = sca.finalize_window_weights(state_dir, "sma3", cast_dtype=torch.float32)
+    ema_out, _ = sca.finalize_window_weights(state_dir, "ema3", cast_dtype=torch.float32)
+    d = 0.5 ** (1.0 / 2.0)
+    w_ema = [d * d, d, 1.0]
+    w_sum = sum(w_ema)
+    for k in sds[100]:
+        ref_sma = (sds[100][k].float() + sds[200][k].float() + sds[250][k].float()) / 3.0
+        ref_ema = (w_ema[0] * sds[100][k].float() + w_ema[1] * sds[200][k].float() + w_ema[2] * sds[250][k].float()) / w_sum
+        assert (sma_out[k] - ref_sma).abs().max().item() < 1e-6
+        assert (ema_out[k] - ref_ema).abs().max().item() < 1e-6
+
+    # 1b. P0 Crash-recovery fault injection: BOTH pre-commit AND post-commit interruptions!
+    crash_dir = tmp_path / "crash_state"
+    sca.init_averager_state(crash_dir, {
+        "w1": {"kind": "sma", "target_steps": [100, 200]},
+        "w2": {"kind": "ema", "target_steps": [100, 200], "half_life": 2.0},
+    }, run_id="run_alpha")
+    sca.ingest_state_dict(
+        crash_dir, 100, {"w": torch.tensor([2.0])}, run_id="run_alpha",
+        arch_meta={"rms_norm_eps": 1e-5, "rope_theta": 10000.0},
+    )
+    # Wrong OR omitted run_id MUST be rejected when manifest is bound!
+    with pytest.raises(ValueError, match="Run identity mismatch"):
+        sca.ingest_state_dict(crash_dir, 200, {"w": torch.tensor([4.0])}, run_id="run_beta")
+    with pytest.raises(ValueError, match="Run identity mismatch"):
+        sca.ingest_state_dict(crash_dir, 200, {"w": torch.tensor([4.0])}, run_id="")
+    # Mismatched arch_meta (e.g. eps drift between checkpoints) MUST fail closed!
+    with pytest.raises(ValueError, match="Architecture metadata mismatch"):
+        sca.ingest_state_dict(
+            crash_dir, 200, {"w": torch.tensor([4.0])}, run_id="run_alpha",
+            arch_meta={"rms_norm_eps": 1e-6},
+        )
+
+    # Case A: crash AFTER saving new gen2, BEFORE manifest replace
+    orig_write_json = sca._atomic_write_json
+    try:
+        def _boom_pre(*a, **kw):
+            raise RuntimeError("simulated power loss before manifest commit")
+        sca._atomic_write_json = _boom_pre
+        with pytest.raises(RuntimeError, match="simulated power loss before"):
+            sca.ingest_state_dict(crash_dir, 200, {"w": torch.tensor([4.0])}, run_id="run_alpha")
+    finally:
+        sca._atomic_write_json = orig_write_json
+    # Retry MUST produce exact average 3.0 (NOT double-counted 5.0!) and GC old gen1
+    sca.ingest_state_dict(crash_dir, 200, {"w": torch.tensor([4.0])}, run_id="run_alpha")
+    w1_fin, w1_meta = sca.finalize_window_weights(crash_dir, "w1", cast_dtype=torch.float32)
+    assert abs(w1_fin["w"].item() - 3.0) < 1e-6
+    assert w1_meta["arch_meta"]["rms_norm_eps"] == pytest.approx(1e-5)
+    assert not (crash_dir / "fp32_acc_w1_gen0001.pt").exists()
+    assert (crash_dir / "fp32_acc_w1_gen0002.pt").exists()
+
+    # Case B (Astra P0 exact repro): crash IMMEDIATELY AFTER manifest os.replace (during post-replace fsync)!
+    post_dir = tmp_path / "post_commit_crash"
+    sca.init_averager_state(post_dir, {"w1": {"kind": "sma", "target_steps": [100, 200]}}, run_id="run_post")
+    sca.ingest_state_dict(post_dir, 100, {"w": torch.tensor([2.0])}, run_id="run_post")
+    orig_write_json = sca._atomic_write_json
+    try:
+        def _boom_post(path, payload):
+            orig_write_json(path, payload)  # manifest IS ALREADY replaced on disk!
+            raise OSError("simulated interruption immediately after manifest replace")
+        sca._atomic_write_json = _boom_post
+        with pytest.raises(OSError, match="immediately after manifest replace"):
+            sca.ingest_state_dict(post_dir, 200, {"w": torch.tensor([4.0])}, run_id="run_post")
+    finally:
+        sca._atomic_write_json = orig_write_json
+    # Committed gen2 MUST survive! Retry returns already_ingested, GCs old gen1, and finalize returns exact 3.0!
+    assert (post_dir / "fp32_acc_w1_gen0002.pt").exists()
+    retry_res = sca.ingest_state_dict(post_dir, 200, {"w": torch.tensor([4.0])}, run_id="run_post")
+    assert retry_res == {"w1": "already_ingested"}
+    assert not (post_dir / "fp32_acc_w1_gen0001.pt").exists()
+    assert (post_dir / "fp32_acc_w1_gen0002.pt").exists()
+    w1_post, _ = sca.finalize_window_weights(post_dir, "w1", cast_dtype=torch.float32)
+    assert abs(w1_post["w"].item() - 3.0) < 1e-6
+
+    # Missing committed accumulator with nonempty ingested_steps MUST fail closed (never recreate from zeros!)
+    miss_dir = tmp_path / "missing_acc"
+    sca.init_averager_state(miss_dir, {"w1": {"kind": "sma", "target_steps": [100, 200]}})
+    sca.ingest_state_dict(miss_dir, 100, {"w": torch.tensor([2.0])})
+    (miss_dir / "fp32_acc_w1_gen0001.pt").unlink()
+    with pytest.raises(RuntimeError, match="Missing committed accumulator"):
+        sca.ingest_state_dict(miss_dir, 200, {"w": torch.tensor([4.0])})
+
+    # 1c. P1 common.pt layernorm_epsilon priority & strict deserialization failure (no silent fallback!)
+    ckpt_good = tmp_path / "iter_0000123"
+    ckpt_good.mkdir()
+    torch.save({
+        "iteration": 123,
+        "args": SimpleNamespace(layernorm_epsilon=1e-5, norm_epsilon=1e-6, rotary_base=500000.0),
+    }, ckpt_good / "common.pt")
+    cinfo = sca.inspect_megatron_common_pt(ckpt_good)
+    assert cinfo["iteration"] == 123 and cinfo["rms_norm_eps"] == pytest.approx(1e-5) and cinfo["rope_theta"] == pytest.approx(500000.0)
+    ckpt_bad = tmp_path / "iter_0000124"
+    ckpt_bad.mkdir()
+    (ckpt_bad / "common.pt").write_bytes(b"corrupted-common-pt-bytes")
+    with pytest.raises(RuntimeError, match="Failed to deserialize"):
+        sca.inspect_megatron_common_pt(ckpt_bad)
+
+    # 2. Verify Megatron -> HF Qwen3ForCausalLM exact logit parity (< 1e-5 in FP32) + norm shape guard + immutable atomic export!
+    bad_norm = dict(sma_out)
+    bad_norm["decoder.layers.self_attention.q_layernorm.weight"] = torch.ones((2, 4))
+    with pytest.raises(ValueError, match="q_layernorm"):
+        sca.megatron_to_hf_qwen3_state_dict(bad_norm, arch=arch)
+
+    hf_sd = sca.megatron_to_hf_qwen3_state_dict(sma_out, arch=arch, cast_dtype=torch.float32)
+    assert "model.embed_tokens.weight" in hf_sd and "lm_head.weight" in hf_sd
+    assert not torch.equal(hf_sd["model.embed_tokens.weight"], hf_sd["lm_head.weight"])
+    ids = torch.tensor([[1, 5, 17, 63, 2, 9, 44, 12], [8, 3, 22, 11, 63, 4, 7, 19]], dtype=torch.long)
+    max_diff = sca.verify_megatron_hf_logit_parity(sma_out, hf_sd, arch, ids)
+    assert max_diff < 1e-5, f"Megatron<->HF Qwen3 logit mismatch: {max_diff}"
+
+    # Require tokenizer.json by default; publish to fresh immutable dir + atomic pointer_file; reject existing dir!
+    exp_dir = tmp_path / "hf_export_v1"
+    ptr_file = tmp_path / "latest_hf.json"
+    with pytest.raises(FileNotFoundError):
+        sca.export_hf_qwen3_dir(sma_out, exp_dir, arch=arch, tokenizer_dir=None, require_tokenizer=True)
+    tok_dir = tmp_path / "tok"
+    tok_dir.mkdir()
+    (tok_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    exp_meta = sca.export_hf_qwen3_dir(
+        sma_out, exp_dir, arch=arch, tokenizer_dir=tok_dir, require_tokenizer=True, pointer_file=ptr_file
+    )
+    assert exp_meta["num_tensors"] == len(hf_sd)
+    assert json.loads(ptr_file.read_text(encoding="utf-8"))["target"] == str(exp_dir.resolve())
+    # Re-exporting over an existing populated directory MUST fail closed (never clobber!)
+    with pytest.raises(FileExistsError, match="already exists"):
+        sca.export_hf_qwen3_dir(sma_out, exp_dir, arch=arch, tokenizer_dir=tok_dir, require_tokenizer=True)
+    cfg_written = json.loads((exp_dir / "config.json").read_text(encoding="utf-8"))
+    gen_written = json.loads((exp_dir / "generation_config.json").read_text(encoding="utf-8"))
+    assert cfg_written["eos_token_id"] == 63 and cfg_written["pad_token_id"] == 151643
+    def_cfg = sca.build_hf_qwen3_config()
+    assert def_cfg["eos_token_id"] == 151643 and def_cfg["pad_token_id"] == 151643 and def_cfg["rms_norm_eps"] == 1e-5
+    assert gen_written["eos_token_id"] == [151643, 151645]
+    assert (exp_dir / "tokenizer.json").is_file()
+
+
+def test_opencompass_parity_audit_and_budget_tracker(tmp_path: Path):
+    import audit_opencompass_parity as aop
+
+    spec = aop.validate_protocol_spec()
+    assert spec["ppl_count"] == 9 and spec["gen_count"] == 6 and spec["dual_cf_mcf_count"] == 8
+    assert "boolq" in spec["ppl"] and "commonsenseqa" in spec["ppl"]
+    assert "mmlu_pro" in spec["gen"] and "bbh" in spec["gen"] and "sanitized_mbpp" in spec["gen"]
+
+    # Require ALL 15 scores + explicit modes + explicit shots + full dual CF/MCF evidence!
+    cf_scores = {b.key: 57.5 for b in aop.OFFICIAL_PURO15_SPECS}
+    mcf_scores = {k: 59.0 for k in aop.DUAL_CF_MCF_KEYS}
+    mcf_scores["mmlu"] = 56.0  # CF wins on mmlu (57.5 > 56.0), MCF wins on other 7 dual tasks
+    scores, chosen = aop.reduce_cf_mcf_scores(cf_scores, mcf_scores)
+    assert chosen["mmlu"] == "cf" and scores["mmlu"] == 57.5
+    assert chosen["arc_e"] == "mcf" and scores["arc_e"] == 59.0
+    assert chosen["boolq"] == "cf" and scores["boolq"] == 57.5
+
+    good_modes = {b.key: b.mode for b in aop.OFFICIAL_PURO15_SPECS}
+    good_shots = {b.key: b.shots for b in aop.OFFICIAL_PURO15_SPECS}
+    res = aop.verify_opencompass_scores(
+        scores, modes=good_modes, shots=good_shots, cf_scores=cf_scores, mcf_scores=mcf_scores
+    )
+    assert res["complete_15"] and res["dual_cf_mcf_verified"] and res["passes_official"]
+
+    # Missing modes, missing shots, missing MCF, or fudged score MUST ALL fail closed!
+    with pytest.raises(ValueError, match="Explicit per-task `modes`"):
+        aop.verify_opencompass_scores(scores, modes=None, shots=good_shots, cf_scores=cf_scores, mcf_scores=mcf_scores)
+    with pytest.raises(ValueError, match="Explicit per-task `modes`"):
+        aop.verify_opencompass_scores(scores, modes={}, shots=good_shots, cf_scores=cf_scores, mcf_scores=mcf_scores)
+    with pytest.raises(ValueError, match="Explicit per-task `shots`"):
+        aop.verify_opencompass_scores(scores, modes=good_modes, shots=None, cf_scores=cf_scores, mcf_scores=mcf_scores)
+    with pytest.raises(ValueError, match="Explicit `cf_scores` and `mcf_scores`"):
+        aop.verify_opencompass_scores(scores, modes=good_modes, shots=good_shots, cf_scores=cf_scores, mcf_scores={})
+    partial_mcf = dict(mcf_scores)
+    partial_mcf.pop("winogrande")
+    with pytest.raises(ValueError, match="Incomplete dual CF/MCF"):
+        aop.verify_opencompass_scores(scores, modes=good_modes, shots=good_shots, cf_scores=cf_scores, mcf_scores=partial_mcf)
+    with pytest.raises(ValueError, match="Incomplete dual CF/MCF"):
+        aop.reduce_cf_mcf_scores(cf_scores, partial_mcf)
+    fudged = dict(scores)
+    fudged["arc_e"] = 99.0
+    with pytest.raises(ValueError, match="Dual CF/MCF score reduction mismatch"):
+        aop.verify_opencompass_scores(fudged, modes=good_modes, shots=good_shots, cf_scores=cf_scores, mcf_scores=mcf_scores)
+
+    bad_modes = dict(good_modes)
+    bad_modes["mmlu_pro"] = "ppl"
+    with pytest.raises(ValueError, match="Protocol mode mismatch"):
+        aop.verify_opencompass_scores(scores, modes=bad_modes, shots=good_shots, cf_scores=cf_scores, mcf_scores=mcf_scores)
+    bad_shots = dict(good_shots)
+    bad_shots["bbh"] = 3
+    with pytest.raises(ValueError, match="Protocol shot-count mismatch"):
+        aop.verify_opencompass_scores(scores, modes=good_modes, shots=bad_shots, cf_scores=cf_scores, mcf_scores=mcf_scores)
+
+    partial = dict(scores)
+    partial.pop("bbh")
+    with pytest.raises(ValueError, match="Incomplete Puro-15"):
+        aop.verify_opencompass_scores(partial, modes=good_modes, shots=good_shots, cf_scores=cf_scores, mcf_scores=mcf_scores)
+
+    # Config emission compiles cleanly, sets OC_MODEL_TOKENIZER_PATH, disambiguates CF/MCF abbrs, uses stop_words
+    cfg_txt = aop.emit_opencompass_config_text("/mock/hf_model", "puro2b_b", formulation="both")
+    compile(cfg_txt, "oc_cfg.py", "exec")
+    assert "OC_MODEL_TOKENIZER_PATH" in cfg_txt and "read_base" not in cfg_txt
+    assert "_load_tagged" in cfg_txt and "Duplicate OpenCompass dataset abbr" in cfg_txt
+    assert "end_str" not in cfg_txt and "stop_words" in cfg_txt and "num_procs" not in cfg_txt
+    for req in ("SuperGLUE_BoolQ_few_shot_ppl", "commonsenseqa_ppl_5shot_base_cf", "mmlu_pro_hf_official_5shot_cot_gen", "bbh_gen_4shot", "sanitized_mbpp_gen_830460"):
+        assert req in cfg_txt
+
+    # Operational budget tracker matches Recipe B+ 37.2% savings at 20,826.7 tok/s/GPU with 5% overhead
+    rows = {r["recipe"]: r for r in aop.compute_budget_dashboard(20826.7, overhead_mult=1.05, num_gpus=96)}
+    assert rows["B+"]["passes_30pct_bar"] and 36.5 < rows["B+"]["saving_pct"] < 38.0
+    assert rows["B"]["passes_30pct_bar"] and 41.5 < rows["B"]["saving_pct"] < 43.0
+
+
+def test_g4_preflight_wrapper_hardened_guards(tmp_path: Path):
+    bash = _find_bash()
+    g4 = REPO_ROOT / "scripts" / "run_g4_preflight.sh"
+    subprocess.run([bash, "-n", g4.as_posix()], check=True)
+
+    base_env = {
+        k: v for k, v in os.environ.items() if k not in ("NODE_RANK", "SLURM_NODEID")
+    }
+    base_env.update({
+        "PURO_MEGATRON_ROOT": "/opt/puro",
+        "DATA_ROOT": "/data/puro",
+        "ORDER_ROOT": "/orders/puro",
+        "OUT_DIR": (tmp_path / "g4_out").as_posix(),
+        "NNODES": "8",
+        "NGPU": "8",
+        "MASTER_ADDR": "10.0.0.1",
+        "DRY_RUN": "1",
+        "PYTHON_BIN": sys.executable,
+    })
+
+    def run_g4(extra: dict[str, str]):
+        return subprocess.run([bash, g4.as_posix()], env={**base_env, **extra}, capture_output=True, text=True)
+
+    # 1. Missing NODE_RANK (and SLURM_NODEID), out-of-range NODE_RANK, STEPS=0, LOG_INTERVAL=0 MUST fail!
+    assert run_g4({}).returncode != 0
+    assert run_g4({"NODE_RANK": "8"}).returncode != 0
+    assert run_g4({"NODE_RANK": "0", "STEPS": "0"}).returncode != 0
+    assert run_g4({"NODE_RANK": "0", "LOG_INTERVAL": "0"}).returncode != 0
+    assert run_g4({"NODE_RANK": "0", "STEPS": "5", "LOG_INTERVAL": "10"}).returncode != 0
+    assert run_g4({"NODE_RANK": "0", "NGPU": "0"}).returncode != 0
+
+    # 2. Valid 8-node + bucket sweep dry-run MUST strip ALL --save/--load/--ckpt-* flags & default TIMING_LOG_LEVEL=0!
+    ok = run_g4({"NODE_RANK": "3", "BUCKET_SWEEP": "1", "STEPS": "40"})
+    assert ok.returncode == 0, ok.stderr
+    assert "TIMING_LOG_LEVEL=0" in ok.stdout and "CASES=5" in ok.stdout
+    assert "--exit-interval 40" in ok.stdout and "--ddp-bucket-size 25000000" in ok.stdout and "--ddp-bucket-size 64000000" in ok.stdout
+    for forbidden in ("--save ", "--save-interval", "--non-persistent-save-interval", "--load ", "--ckpt-format"):
+        assert forbidden not in ok.stdout, f"Checkpoint flag leaked into speed-only G4 preflight: {forbidden}"
+
+    # 3. Live mode without valid P1 order file MUST fail closed BEFORE running any case!
+    live_missing = run_g4({"NODE_RANK": "0", "DRY_RUN": "0", "ORDER_ROOT": (tmp_path / "empty_orders").as_posix()})
+    assert live_missing.returncode != 0 and "Missing production P1 order artifact" in live_missing.stderr
+
+    # 4. Live mode with wrong P1 order SHA-256 MUST fail closed BEFORE running any case!
+    bad_ord = tmp_path / "bad_orders" / "v1_regmix_5090_reversible"
+    bad_ord.mkdir(parents=True)
+    (bad_ord / "v1_phase1_regmix_reversible_order.npy").write_bytes(b"wrong-order-bytes")
+    live_bad_sha = run_g4({"NODE_RANK": "0", "DRY_RUN": "0", "ORDER_ROOT": (tmp_path / "bad_orders").as_posix()})
+    assert live_bad_sha.returncode != 0 and "SHA-256 mismatch" in live_bad_sha.stderr

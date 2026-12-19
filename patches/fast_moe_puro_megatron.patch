@@ -743,15 +743,96 @@ index bdc2b417e..83cf19598 100644
  import json
  import sys
  
-@@ -73,6 +74,7 @@ def get_batch(data_iterator, vp_stage: Optional[int] = None):
-     needs_model_input = (
-         is_first_or_last_pipeline_stage(vp_stage)
-         or mtp_on_this_rank(config, ignore_virtual=False, vp_stage=vp_stage)
-+        or os.environ.get("PURO_ENGRAM", "0") == "1"
-     )
+@@ -66,13 +67,31 @@
+ stimer = StragglerDetector()
++_PURO_GET_BATCH_CACHE = {}
+ 
+ 
+ def get_batch(data_iterator, vp_stage: Optional[int] = None):
+     """Generate a batch."""
+     args = get_args()
+-    config = core_transformer_config_from_args(args)
+-    needs_model_input = (
+-        is_first_or_last_pipeline_stage(vp_stage)
+-        or mtp_on_this_rank(config, ignore_virtual=False, vp_stage=vp_stage)
+-    )
++    _fast_batch = os.environ.get("PURO_TP1_FAST_BATCH", "0") == "1"
++    _engram_on = os.environ.get("PURO_ENGRAM", "0") == "1"
++    if _fast_batch:
++        _cache_key = (id(args), vp_stage, _engram_on)
++        _cached = _PURO_GET_BATCH_CACHE.get(_cache_key)
++        if _cached is None:
++            config = core_transformer_config_from_args(args)
++            needs_model_input = (
++                is_first_or_last_pipeline_stage(vp_stage)
++                or mtp_on_this_rank(config, ignore_virtual=False, vp_stage=vp_stage)
++                or _engram_on
++            )
++            _PURO_GET_BATCH_CACHE[_cache_key] = needs_model_input
++        else:
++            needs_model_input = _cached
++    else:
++        config = core_transformer_config_from_args(args)
++        needs_model_input = (
++            is_first_or_last_pipeline_stage(vp_stage)
++            or mtp_on_this_rank(config, ignore_virtual=False, vp_stage=vp_stage)
++            or _engram_on
++        )
      # Packed THD attention needs cu_seqlens/rotary metadata on every PP stage.
      # Dense attention can keep the cheaper legacy path and skip middle-stage data.
-@@ -252,6 +254,7 @@ def is_dataset_built_on_rank(vp_stage=None):
+@@ -95,27 +114,38 @@
+     max_seqlen = batch.pop('max_seqlen', None)
+     local_cp_size = batch.pop('local_cp_size', None)
++    puro_cpu_cu_seqlens = batch.pop('puro_cpu_cu_seqlens', None)
++    puro_cpu_max_seqlen = batch.pop('puro_cpu_max_seqlen', None)
+     if local_cp_size is not None:
+         local_cp_size = int(local_cp_size.item())
+ 
+     if cu_seqlens is None and local_cp_size is None:
+         if args.attention_type == "thd":
+-            # CustomGPTDataset path: build packed_seq_params from EOS tokens at runtime
+-            batch = get_batch_on_this_cp_rank(batch)
+-            eos_id = args.eos_token_id
+-            tokens_list = [batch["tokens"][i].clone() for i in range(len(batch["tokens"]))]
+-            for t in tokens_list:
+-                t[-1] = eos_id
+-            tokens_flat = torch.cat(tokens_list, dim=0)
+-            boundaries = (tokens_flat == eos_id).nonzero().flatten() + 1
+-            cu_seqlens_built = torch.cat([
+-                torch.tensor([0], dtype=torch.int32, device=torch.cuda.current_device()),
+-                boundaries.to(torch.int32)
+-            ])
+-            max_seq_len = int((cu_seqlens_built[1:] - cu_seqlens_built[:-1]).max().item())
++            if (
++                puro_cpu_cu_seqlens is not None
++                and puro_cpu_max_seqlen is not None
++                and args.context_parallel_size == 1
++            ):
++                # CPU-precomputed THD metadata path (zero GPU nonzero/.item() syncs)
++                cu_seqlens_built = puro_cpu_cu_seqlens
++                max_seq_len = int(puro_cpu_max_seqlen)
++            else:
++                # CustomGPTDataset path: build packed_seq_params from EOS tokens at runtime
++                batch = get_batch_on_this_cp_rank(batch)
++                eos_id = args.eos_token_id
++                tokens_list = [batch["tokens"][i].clone() for i in range(len(batch["tokens"]))]
++                for t in tokens_list:
++                    t[-1] = eos_id
++                tokens_flat = torch.cat(tokens_list, dim=0)
++                boundaries = (tokens_flat == eos_id).nonzero().flatten() + 1
++                cu_seqlens_built = torch.cat([
++                    torch.tensor([0], dtype=torch.int32, device=torch.cuda.current_device()),
++                    boundaries.to(torch.int32)
++                ])
++                max_seq_len = int((cu_seqlens_built[1:] - cu_seqlens_built[:-1]).max().item())
+             packed_seq_params = PackedSeqParams(
+                 cu_seqlens_q=cu_seqlens_built,
+                 cu_seqlens_kv=cu_seqlens_built,
+                 max_seqlen_q=max_seq_len,
+                 max_seqlen_kv=max_seq_len,
+                 qkv_format='thd',
+             )
+@@ -252,6 +282,7 @@ def is_dataset_built_on_rank(vp_stage=None):
      needs_model_input = (
          is_first_or_last_pipeline_stage(vp_stage)
          or mtp_on_this_rank(config, ignore_virtual=False, vp_stage=vp_stage)
@@ -759,7 +840,7 @@ index bdc2b417e..83cf19598 100644
      )
      return (
          needs_model_input
-@@ -380,6 +383,164 @@ class CustomGPTDataset:
+@@ -380,6 +411,164 @@ class CustomGPTDataset:
          )
  
          self.cur_file_idx = -1
@@ -924,7 +1005,7 @@ index bdc2b417e..83cf19598 100644
  
      def __len__(self):
          return self.size
-@@ -387,10 +548,63 @@ class CustomGPTDataset:
+@@ -387,10 +576,63 @@ class CustomGPTDataset:
      def _logical_to_real_idx(self, idx):
          idx = int(idx)
 +        if self._regmix_order is not None:
@@ -1207,3 +1288,85 @@ diff --git a/megatron/core/distributed/param_and_grad_buffer.py b/megatron/core/
  
      def register_grad_ready(
          self, param: torch.nn.Parameter, force_all_reduce: Optional[bool] = False
+diff --git a/megatron/training/utils.py b/megatron/training/utils.py
+--- a/megatron/training/utils.py
++++ b/megatron/training/utils.py
+@@ -526,15 +526,22 @@
+ 
+     if mpu.get_tensor_model_parallel_rank() == 0:
+         assert data_iterator is not None
+         data = next(data_iterator)
+         batch = {
+             'tokens': data["tokens"].cuda(non_blocking=True),
+             'labels': data["labels"].cuda(non_blocking=True),
+             'loss_mask': data["loss_mask"].cuda(non_blocking=True),
+         }
+-        _broadcast(batch['tokens'])
+-        _broadcast(batch['labels'])
+-        _broadcast(batch['loss_mask'])
++        _tp_size = mpu.get_tensor_model_parallel_world_size()
++        if _tp_size == 1:
++            if "puro_cpu_cu_seqlens" in data:
++                batch['puro_cpu_cu_seqlens'] = data["puro_cpu_cu_seqlens"].cuda(non_blocking=True)
++            if "puro_cpu_max_seqlen" in data:
++                batch['puro_cpu_max_seqlen'] = int(data["puro_cpu_max_seqlen"])
++        if not (_tp_size == 1 and os.environ.get("PURO_TP1_FAST_BATCH", "0") == "1"):
++            _broadcast(batch['tokens'])
++            _broadcast(batch['labels'])
++            _broadcast(batch['loss_mask'])
+     else:
+         tokens = torch.empty(
+             (args.micro_batch_size, args.seq_length),
+diff --git a/megatron/training/datasets/data_samplers.py b/megatron/training/datasets/data_samplers.py
+--- a/megatron/training/datasets/data_samplers.py
++++ b/megatron/training/datasets/data_samplers.py
+@@ -5,4 +5,5 @@
+ 
++import os
+ import random
+ 
+ import numpy as np
+@@ -16,6 +17,28 @@
+ from megatron.training import get_args
+ from megatron.training.dist_signal_handler import DistributedSignalHandler
+ 
++
++class _PuroCpuThdCollator:
++    """Picklable CPU collator that precomputes THD cu_seqlens and max_seqlen in worker processes."""
++
++    def __init__(self, eos_id: int):
++        self.eos_id = int(eos_id)
++
++    def __call__(self, samples):
++        batch = torch.utils.data.default_collate(samples)
++        if isinstance(batch, dict) and "tokens" in batch and "cu_seqlens" not in batch:
++            tokens = batch["tokens"]
++            if torch.is_tensor(tokens) and tokens.ndim == 2 and tokens.numel() > 0:
++                eos_mask = tokens.eq(self.eos_id)
++                eos_mask[:, -1] = True
++                ends = eos_mask.reshape(-1).nonzero(as_tuple=False).reshape(-1) + 1
++                cu = torch.empty(ends.numel() + 1, dtype=torch.int32)
++                cu[0] = 0
++                cu[1:] = ends.to(torch.int32)
++                batch["puro_cpu_cu_seqlens"] = cu
++                batch["puro_cpu_max_seqlen"] = int((cu[1:] - cu[:-1]).max().item())
++        return batch
++
+ 
+ def build_pretraining_data_loader(dataset, consumed_samples):
+     """Build dataloader given an input dataset."""
+@@ -81,6 +104,14 @@
+     # Torch dataloader.
+     if args.hybrid_context_parallel:
+         extra_kwargs = {"collate_fn": lambda x: x,}
++    elif (
++        os.environ.get("PURO_CPU_THD_METADATA", "0") == "1"
++        and getattr(args, "attention_type", None) == "thd"
++        and getattr(args, "tensor_model_parallel_size", 1) == 1
++        and getattr(args, "context_parallel_size", 1) == 1
++        and getattr(args, "eos_token_id", None) is not None
++    ):
++        extra_kwargs = {"collate_fn": _PuroCpuThdCollator(args.eos_token_id)}
+     else:
+         extra_kwargs = {}
+     return torch.utils.data.DataLoader(

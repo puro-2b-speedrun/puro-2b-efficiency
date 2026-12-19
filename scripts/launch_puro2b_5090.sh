@@ -2,9 +2,10 @@
 # Production launcher for Dense Puro-2B Single-Trajectory Speedrun on RTX 5090 clusters.
 #
 # Hardened lifecycle & single-trajectory guarantees:
-#   RECIPE=A  (Safe):     439.38B P1 + 560.00B P2 = 999.38B total
-#   RECIPE=B  (Primary):  350.00B P1 + 576.55B P2 = 926.55B total
-#   RECIPE=C  (Moonshot): 310.00B P1 + 530.00B P2 = 840.00B total
+#   RECIPE=A      (Safe):              439.38B P1 + 560.00B P2 =   999.38B total
+#   RECIPE=B+|B_PLUS (Quality Ins.):   350.00B P1 + 660.00B P2 = 1,010.00B total
+#   RECIPE=B      (Primary):           350.00B P1 + 576.55B P2 =   926.55B total
+#   RECIPE=C      (Moonshot):          310.00B P1 + 530.00B P2 =   840.00B total
 #
 # Explicit stage x mode lifecycle:
 #   STAGE=p1  MODE=fresh|resume
@@ -47,6 +48,7 @@ MASTER_PORT=${MASTER_PORT:-29500}
 SELECTIVE_RECOMPUTE=${SELECTIVE_RECOMPUTE:-0}
 EMPTY_UNUSED_MEMORY_LEVEL=${EMPTY_UNUSED_MEMORY_LEVEL:-0}
 ATTENTION_BACKEND=${ATTENTION_BACKEND:-flash}
+LOG_INTERVAL=${LOG_INTERVAL:-1}
 DRY_RUN=${DRY_RUN:-0}
 
 # Require explicit MODE for P2/CMA so restarts can NEVER silently reset LR/dataloader!
@@ -82,6 +84,11 @@ _require_uint NNODES "$NNODES"
 _require_uint NODE_RANK "$NODE_RANK"
 _require_uint MICRO_BATCH "$MICRO_BATCH"
 _require_uint MASTER_PORT "$MASTER_PORT"
+_require_uint LOG_INTERVAL "$LOG_INTERVAL"
+if (( LOG_INTERVAL < 1 )); then
+  echo "[launch_puro2b_5090] ERROR: LOG_INTERVAL must be >= 1 (got $LOG_INTERVAL)" >&2
+  exit 2
+fi
 
 if (( GLOBAL_BATCH != 1536 )); then
   echo "[launch_puro2b_5090] ERROR: Recipe coordinates require GLOBAL_BATCH=1536 (got $GLOBAL_BATCH)" >&2
@@ -175,7 +182,7 @@ for _arg in "$@"; do
       --log-memory-to-tensorboard|--profile|--record-memory-history)
         ;;
       --timing-log-level|--timing-log-option|\
-      --eval-interval|--eval-iters|--log-interval|--seed|\
+      --eval-interval|--eval-iters|--seed|\
       --profile-step-start|--profile-step-end)
         if (( _has_eq == 0 )); then
           _expect_val=1
@@ -219,6 +226,12 @@ export PURO_REGMIX_ALLOW_WRAP=0
 export PURO_NO_BATCH_P2P_SYNC="${PURO_NO_BATCH_P2P_SYNC:-0}"
 export PURO_BF16_COMM_ALLREDUCE="${PURO_BF16_COMM_ALLREDUCE:-0}"
 export PURO_BF16_COMM_MAX_INFLIGHT="${PURO_BF16_COMM_MAX_INFLIGHT:-2}"
+export PURO_CPU_THD_METADATA="${PURO_CPU_THD_METADATA:-0}"
+export PURO_TP1_FAST_BATCH="${PURO_TP1_FAST_BATCH:-0}"
+if [[ ! $PURO_CPU_THD_METADATA =~ ^[01]$ || ! $PURO_TP1_FAST_BATCH =~ ^[01]$ ]]; then
+  echo "[launch_puro2b_5090] ERROR: PURO_CPU_THD_METADATA and PURO_TP1_FAST_BATCH must be 0 or 1" >&2
+  exit 2
+fi
 # Prevent stale NVTE_*_ATTN overrides from conflicting with Megatron --attention-backend.
 # Default ATTENTION_BACKEND=flash locks FlashAttention-2 (2.7.3) via NVTE_FLASH_ATTN_V4=0,
 # eliminating cuDNN THD plan-cache VRAM leak (+4.4 MiB/step) and beta FA4 sm_120 crash.
@@ -242,6 +255,7 @@ P1_ORDER="${ORDER_ROOT}/v1_regmix_5090_reversible/v1_phase1_regmix_reversible_or
 
 case "$RECIPE" in
   A)
+    RECIPE_TAG="A"
     P1_STEPS=69838
     P1_SAMPLES=107271168
     P1_TERM_LR="0.00103847632916"
@@ -253,7 +267,21 @@ case "$RECIPE" in
     P2_ORDER="${ORDER_ROOT}/v1_p2_5090_compressed/p2_trans44b_term200b_tot560b_order.npy"
     P2_ORDER_SHA256="10e3eba62cc6aa5d2fe97111af890d92fcf0b0c62aa57f7872b312080c80ca70"
     ;;
+  B+|B_PLUS)
+    RECIPE_TAG="Bplus"
+    P1_STEPS=55631
+    P1_SAMPLES=85449216
+    P1_TERM_LR="0.00110332883263"
+    P2_SAMPLES=161132544
+    TOTAL_STEPS=160535
+    TOTAL_SAMPLES=246581760
+    CMA_ENTRY_STEP=156000
+    CMA_CONST_LR="5.726460626849476e-05"
+    P2_ORDER="${ORDER_ROOT}/v1_p2_5090_compressed/p2_trans44b_term200b_tot660b_order.npy"
+    P2_ORDER_SHA256="f18659eed7e0a14b9f49d1d113becaa9bf3214dbfbbf9992973dc68f2f50a5f5"
+    ;;
   B)
+    RECIPE_TAG="B"
     P1_STEPS=55631
     P1_SAMPLES=85449216
     P1_TERM_LR="0.00110332883263"
@@ -266,6 +294,7 @@ case "$RECIPE" in
     P2_ORDER_SHA256="03f24caa5803954d789c274cb9037b93ff0a4b5bba64927ba305ba899a7a0bee"
     ;;
   C)
+    RECIPE_TAG="C"
     P1_STEPS=49273
     P1_SAMPLES=75683328
     P1_TERM_LR="0.00114107377501"
@@ -278,7 +307,7 @@ case "$RECIPE" in
     P2_ORDER_SHA256="f6db92548b1200d67ac9418ef57ca4818bd7bb3e0ac379b890ebe8ff05056680"
     ;;
   *)
-    echo "[launch_puro2b_5090] ERROR: Unknown RECIPE=$RECIPE (expected A, B, or C)" >&2
+    echo "[launch_puro2b_5090] ERROR: Unknown RECIPE=$RECIPE (expected A, B+, B_PLUS, B, or C)" >&2
     exit 2
     ;;
 esac
@@ -312,7 +341,7 @@ case "$STAGE" in
     DEFAULT_SAVE="${RUN_DIR}/ckpt_p1"
     ;;
   p2)
-    DEFAULT_SAVE="${RUN_DIR}/ckpt_p2_${RECIPE}"
+    DEFAULT_SAVE="${RUN_DIR}/ckpt_p2_${RECIPE_TAG}"
     if [[ $MODE == transition ]]; then
       DEFAULT_LOAD="${RUN_DIR}/ckpt_p1"
     else
@@ -320,9 +349,9 @@ case "$STAGE" in
     fi
     ;;
   cma)
-    DEFAULT_SAVE="${RUN_DIR}/ckpt_cma_${RECIPE}"
+    DEFAULT_SAVE="${RUN_DIR}/ckpt_cma_${RECIPE_TAG}"
     if [[ $MODE == transition ]]; then
-      DEFAULT_LOAD="${RUN_DIR}/ckpt_p2_${RECIPE}"
+      DEFAULT_LOAD="${RUN_DIR}/ckpt_p2_${RECIPE_TAG}"
     else
       DEFAULT_LOAD="${DEFAULT_SAVE}"
     fi
@@ -475,8 +504,8 @@ data_args=(
 )
 
 runtime_args=(
-  --log-interval 1
-  --tensorboard-log-interval 1
+  --log-interval "$LOG_INTERVAL"
+  --tensorboard-log-interval "$LOG_INTERVAL"
   --eval-iters 5
   --eval-interval 200
   --log-throughput
@@ -665,7 +694,7 @@ cmd=(
 )
 
 if [[ $DRY_RUN == 1 ]]; then
-  echo "RECIPE=$RECIPE STAGE=$STAGE MODE=$MODE PRECISION=$PRECISION ATTN=$ATTENTION_BACKEND NVTE_FLASH_ATTN_V4=${NVTE_FLASH_ATTN_V4:-unset} DP=$DP_SIZE PURO_REGMIX_ORDER_NPY=$PURO_REGMIX_ORDER_NPY PURO_REGMIX_REQUIRED_SAMPLES=$PURO_REGMIX_REQUIRED_SAMPLES PURO_BF16_COMM_ALLREDUCE=$PURO_BF16_COMM_ALLREDUCE PURO_BF16_COMM_MAX_INFLIGHT=$PURO_BF16_COMM_MAX_INFLIGHT"
+  echo "RECIPE=$RECIPE RECIPE_TAG=$RECIPE_TAG STAGE=$STAGE MODE=$MODE PRECISION=$PRECISION ATTN=$ATTENTION_BACKEND NVTE_FLASH_ATTN_V4=${NVTE_FLASH_ATTN_V4:-unset} LOG_INTERVAL=$LOG_INTERVAL DP=$DP_SIZE PURO_REGMIX_ORDER_NPY=$PURO_REGMIX_ORDER_NPY PURO_REGMIX_REQUIRED_SAMPLES=$PURO_REGMIX_REQUIRED_SAMPLES PURO_BF16_COMM_ALLREDUCE=$PURO_BF16_COMM_ALLREDUCE PURO_BF16_COMM_MAX_INFLIGHT=$PURO_BF16_COMM_MAX_INFLIGHT PURO_CPU_THD_METADATA=$PURO_CPU_THD_METADATA PURO_TP1_FAST_BATCH=$PURO_TP1_FAST_BATCH"
   printf '%q ' "${cmd[@]}"
   echo
   exit 0

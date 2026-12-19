@@ -205,6 +205,7 @@ def main() -> None:
     recipes = [
         compute_schedule("Official_1.40T_BatchAlignedRef", 107_271_876, 234_596_053),
         compute_schedule("RecipeA_Safe_439B+560B", 107_271_876, int(round(560.0e9 / SEQ_LEN))),
+        compute_schedule("RecipeBPlus_QualityInsurance_350B+660B", int(round(350.0e9 / SEQ_LEN)), int(round(660.0e9 / SEQ_LEN))),
         compute_schedule("RecipeB_Stretch_350B+576.55B", int(round(350.0e9 / SEQ_LEN)), int(round(576.55e9 / SEQ_LEN))),
         compute_schedule("RecipeC_Moonshot_310B+530B", int(round(310.0e9 / SEQ_LEN)), int(round(530.0e9 / SEQ_LEN))),
     ]

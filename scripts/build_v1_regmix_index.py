@@ -19,7 +19,10 @@ from pathlib import Path
 from typing import Tuple
 
 import numpy as np
-from tokenizers import Tokenizer
+try:
+    from tokenizers import Tokenizer
+except ImportError:  # Only required for raw token-decoding scans, not order construction
+    Tokenizer = None
 
 
 DOMAIN_NAMES = ["en_web_synth", "zh_web_edu", "code", "math", "academic_arxiv"]
@@ -53,6 +56,11 @@ def build_token_class_lut(tokenizer_path: str, vocab_size: int = 151936) -> np.n
        bit 4 (16): Token ending with backslash '\\' (LaTeX command prefix)
        bit 5 (32): Strong code structural punctuation / indentation token
     """
+    if Tokenizer is None:
+        raise RuntimeError(
+            "The 'tokenizers' package is required for build_token_class_lut(); "
+            "install 'tokenizers' or use precomputed domain labels."
+        )
     tok = Tokenizer.from_file(tokenizer_path)
     lut = np.zeros(vocab_size, dtype=np.uint8)
 
