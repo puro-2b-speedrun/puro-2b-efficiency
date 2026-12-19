@@ -204,8 +204,8 @@ def verify_opencompass_scores(
     for b in OFFICIAL_PURO15_SPECS:
         if b.key not in shots:
             shot_mismatches.append(f"{b.key}: missing shot count (official={b.shots})")
-        elif isinstance(shots[b.key], bool) or int(shots[b.key]) != b.shots:
-            shot_mismatches.append(f"{b.key}: got {shots[b.key]}-shot, official requires {b.shots}-shot")
+        elif isinstance(shots[b.key], bool) or not isinstance(shots[b.key], int) or shots[b.key] != b.shots:
+            shot_mismatches.append(f"{b.key}: got {shots[b.key]!r}-shot, official requires {b.shots}-shot")
     if shot_mismatches:
         raise ValueError(f"Protocol shot-count mismatch against official Puro-2B: {shot_mismatches}")
 
@@ -278,7 +278,7 @@ import copy
 import importlib
 import os
 
-os.environ.setdefault("OC_MODEL_TOKENIZER_PATH", {model_path!r})
+os.environ["OC_MODEL_TOKENIZER_PATH"] = {model_path!r}
 
 from opencompass.models import HuggingFaceBaseModel
 

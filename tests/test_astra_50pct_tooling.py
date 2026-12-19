@@ -786,16 +786,38 @@ def test_streaming_ckpt_averager_fp32_math_and_hf_qwen3_logit_parity(tmp_path: P
     with pytest.raises(RuntimeError, match="Failed to deserialize"):
         sca.inspect_megatron_common_pt(ckpt_bad)
 
-    # 2. Verify Megatron -> HF Qwen3ForCausalLM exact logit parity (< 1e-5 in FP32) + norm shape guard + immutable atomic export!
+    # 2. Verify Megatron -> HF Qwen3ForCausalLM exact logit parity (< 1e-5 in FP32), padded vocab slicing, norm shape guard & immutable export!
     bad_norm = dict(sma_out)
     bad_norm["decoder.layers.self_attention.q_layernorm.weight"] = torch.ones((2, 4))
     with pytest.raises(ValueError, match="q_layernorm"):
         sca.megatron_to_hf_qwen3_state_dict(bad_norm, arch=arch)
 
+    # Simulate official NullTokenizer Megatron vocab padding (+16 dummy tail rows, mirroring 151936 -> 152064)
+    padded_meg = dict(sma_out)
+    padded_meg["embedding.word_embeddings.weight"] = torch.cat([sma_out["embedding.word_embeddings.weight"], torch.randn(16, 32)], dim=0)
+    padded_meg["output_layer.weight"] = torch.cat([sma_out["output_layer.weight"], torch.randn(16, 32)], dim=0)
+    hf_sd_pad = sca.megatron_to_hf_qwen3_state_dict(padded_meg, arch=arch, cast_dtype=torch.float32)
+    assert tuple(hf_sd_pad["model.embed_tokens.weight"].shape) == (64, 32)
+    assert tuple(hf_sd_pad["lm_head.weight"].shape) == (64, 32)
+    ids = torch.tensor([[1, 5, 17, 63, 2, 9, 44, 12], [8, 3, 22, 11, 63, 4, 7, 19]], dtype=torch.long)
+    assert sca.verify_megatron_hf_logit_parity(padded_meg, hf_sd_pad, arch, ids) < 1e-5
+
+    # Excessive padding (> 1024) MUST fail closed!
+    over_pad = dict(sma_out)
+    over_pad["embedding.word_embeddings.weight"] = torch.zeros(64 + 1025, 32)
+    over_pad["output_layer.weight"] = torch.zeros(64 + 1025, 32)
+    with pytest.raises(ValueError, match="max allowed Megatron padding"):
+        sca.megatron_to_hf_qwen3_state_dict(over_pad, arch=arch)
+
+    # Passing run_id to an unbound state MUST fail closed even on first ingest
+    unbound_dir = tmp_path / "unbound_state"
+    sca.init_averager_state(unbound_dir, {"w1": {"kind": "sma", "target_steps": [100]}})
+    with pytest.raises(ValueError, match="unbound averager state"):
+        sca.ingest_state_dict(unbound_dir, 100, {"w": torch.tensor([1.0])}, run_id="unexpected")
+
     hf_sd = sca.megatron_to_hf_qwen3_state_dict(sma_out, arch=arch, cast_dtype=torch.float32)
     assert "model.embed_tokens.weight" in hf_sd and "lm_head.weight" in hf_sd
     assert not torch.equal(hf_sd["model.embed_tokens.weight"], hf_sd["lm_head.weight"])
-    ids = torch.tensor([[1, 5, 17, 63, 2, 9, 44, 12], [8, 3, 22, 11, 63, 4, 7, 19]], dtype=torch.long)
     max_diff = sca.verify_megatron_hf_logit_parity(sma_out, hf_sd, arch, ids)
     assert max_diff < 1e-5, f"Megatron<->HF Qwen3 logit mismatch: {max_diff}"
 
@@ -808,9 +830,10 @@ def test_streaming_ckpt_averager_fp32_math_and_hf_qwen3_logit_parity(tmp_path: P
     tok_dir.mkdir()
     (tok_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
     exp_meta = sca.export_hf_qwen3_dir(
-        sma_out, exp_dir, arch=arch, tokenizer_dir=tok_dir, require_tokenizer=True, pointer_file=ptr_file
+        padded_meg, exp_dir, arch=arch, tokenizer_dir=tok_dir, require_tokenizer=True, pointer_file=ptr_file
     )
     assert exp_meta["num_tensors"] == len(hf_sd)
+    assert exp_meta["megatron_padded_vocab_size"] == 80 and exp_meta["trimmed_vocab_padding_rows"] == 16
     assert json.loads(ptr_file.read_text(encoding="utf-8"))["target"] == str(exp_dir.resolve())
     # Re-exporting over an existing populated directory MUST fail closed (never clobber!)
     with pytest.raises(FileExistsError, match="already exists"):
@@ -876,6 +899,10 @@ def test_opencompass_parity_audit_and_budget_tracker(tmp_path: Path):
     bad_shots["bbh"] = 3
     with pytest.raises(ValueError, match="Protocol shot-count mismatch"):
         aop.verify_opencompass_scores(scores, modes=good_modes, shots=bad_shots, cf_scores=cf_scores, mcf_scores=mcf_scores)
+    float_shots = dict(good_shots)
+    float_shots["mmlu"] = 5.9  # type: ignore[assignment]
+    with pytest.raises(ValueError, match="Protocol shot-count mismatch"):
+        aop.verify_opencompass_scores(scores, modes=good_modes, shots=float_shots, cf_scores=cf_scores, mcf_scores=mcf_scores)
 
     partial = dict(scores)
     partial.pop("bbh")
@@ -885,7 +912,7 @@ def test_opencompass_parity_audit_and_budget_tracker(tmp_path: Path):
     # Config emission compiles cleanly, sets OC_MODEL_TOKENIZER_PATH, disambiguates CF/MCF abbrs, uses stop_words
     cfg_txt = aop.emit_opencompass_config_text("/mock/hf_model", "puro2b_b", formulation="both")
     compile(cfg_txt, "oc_cfg.py", "exec")
-    assert "OC_MODEL_TOKENIZER_PATH" in cfg_txt and "read_base" not in cfg_txt
+    assert 'os.environ["OC_MODEL_TOKENIZER_PATH"] =' in cfg_txt and "read_base" not in cfg_txt
     assert "_load_tagged" in cfg_txt and "Duplicate OpenCompass dataset abbr" in cfg_txt
     assert "end_str" not in cfg_txt and "stop_words" in cfg_txt and "num_procs" not in cfg_txt
     for req in ("SuperGLUE_BoolQ_few_shot_ppl", "commonsenseqa_ppl_5shot_base_cf", "mmlu_pro_hf_official_5shot_cot_gen", "bbh_gen_4shot", "sanitized_mbpp_gen_830460"):
@@ -928,12 +955,13 @@ def test_g4_preflight_wrapper_hardened_guards(tmp_path: Path):
     assert run_g4({"NODE_RANK": "0", "STEPS": "5", "LOG_INTERVAL": "10"}).returncode != 0
     assert run_g4({"NODE_RANK": "0", "NGPU": "0"}).returncode != 0
 
-    # 2. Valid 8-node + bucket sweep dry-run MUST strip ALL --save/--load/--ckpt-* flags & default TIMING_LOG_LEVEL=0!
-    ok = run_g4({"NODE_RANK": "3", "BUCKET_SWEEP": "1", "STEPS": "40"})
+    # 2. Valid 8-node + bucket sweep dry-run MUST strip ALL --save/--load/--ckpt-* flags, default TIMING_LOG_LEVEL=0, and pin MBS=2!
+    ok = run_g4({"NODE_RANK": "3", "BUCKET_SWEEP": "1", "STEPS": "40", "MICRO_BATCH": "4", "SELECTIVE_RECOMPUTE": "1"})
     assert ok.returncode == 0, ok.stderr
     assert "TIMING_LOG_LEVEL=0" in ok.stdout and "CASES=5" in ok.stdout
+    assert "--micro-batch-size 2" in ok.stdout and "--recompute-granularity" not in ok.stdout
     assert "--exit-interval 40" in ok.stdout and "--ddp-bucket-size 25000000" in ok.stdout and "--ddp-bucket-size 64000000" in ok.stdout
-    for forbidden in ("--save ", "--save-interval", "--non-persistent-save-interval", "--load ", "--ckpt-format"):
+    for forbidden in ("--save ", "--save-interval", "--non-persistent-save-interval", "--non-persistent-ckpt-num-to-keep", "--load ", "--ckpt-format"):
         assert forbidden not in ok.stdout, f"Checkpoint flag leaked into speed-only G4 preflight: {forbidden}"
 
     # 3. Live mode without valid P1 order file MUST fail closed BEFORE running any case!

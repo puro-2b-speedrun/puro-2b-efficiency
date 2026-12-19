@@ -202,6 +202,12 @@ def inspect_megatron_common_pt(ckpt_dir: Path, require_common_pt: bool = True) -
         rb = getattr(args_obj, "rotary_base", None)
         if rb is not None:
             info["rope_theta"] = float(rb)
+        pv = getattr(args_obj, "padded_vocab_size", None)
+        if pv is not None:
+            info["padded_vocab_size"] = int(pv)
+        vs = getattr(args_obj, "vocab_size", None)
+        if vs is not None:
+            info["vocab_size"] = int(vs)
     return info
 
 
@@ -353,9 +359,9 @@ def ingest_state_dict(
             if not run_id or run_id != bound_run_id:
                 raise ValueError(f"Run identity mismatch: state bound to {bound_run_id!r}, got {run_id!r}")
         elif run_id:
-            has_any = any(w.get("ingested_steps") for w in manifest["windows"].values())
-            if has_any:
-                raise ValueError(f"Cannot attach run_id={run_id!r} to an unbound non-empty averager state")
+            raise ValueError(
+                f"Cannot pass run_id={run_id!r} to an unbound averager state; initialize with --run-id explicitly"
+            )
 
         updated_arch_meta = _merge_verified_arch_meta(manifest.get("arch_meta") or {}, arch_meta or {})
 
@@ -511,8 +517,18 @@ def megatron_to_hf_qwen3_state_dict(
     emb = megatron_sd["embedding.word_embeddings.weight"]
     lm = megatron_sd["output_layer.weight"]
     fnorm = megatron_sd["decoder.final_layernorm.weight"]
-    if tuple(emb.shape) != (vocab, hidden) or tuple(lm.shape) != (vocab, hidden):
+    # Official Puro-Megatron (`--tokenizer-type NullTokenizer --vocab-size 151936 --make-vocab-size-divisible-by 128`)
+    # appends 1 NullTokenizer EOD + 127 dummy rows -> (152064, H). Safely slice [:vocab] when exporting to HF!
+    if emb.ndim != 2 or lm.ndim != 2 or tuple(emb.shape) != tuple(lm.shape) or int(emb.shape[1]) != hidden:
         raise ValueError(f"Unexpected emb/lm shapes: {tuple(emb.shape)}, {tuple(lm.shape)} vs ({vocab}, {hidden})")
+    emb_rows = int(emb.shape[0])
+    if emb_rows < vocab or (emb_rows - vocab) > 1024:
+        raise ValueError(
+            f"Unexpected emb/lm vocab rows {emb_rows} vs target vocab_size={vocab} (max allowed Megatron padding=1024)"
+        )
+    if emb_rows > vocab:
+        emb = emb[:vocab]
+        lm = lm[:vocab]
     if tuple(fnorm.shape) != (hidden,):
         raise ValueError(f"Unexpected final_layernorm shape: {tuple(fnorm.shape)} vs ({hidden},)")
 
@@ -679,6 +695,9 @@ def verify_megatron_hf_logit_parity(
         x_glu, x_lin = torch.chunk(fc1, 2, dim=-1)
         hm = hm + F.linear(F.silu(x_glu) * x_lin, megatron_sd["decoder.layers.mlp.linear_fc2.weight"][i].float())
     logits_m = F.linear(_rms_norm(hm, megatron_sd["decoder.final_layernorm.weight"].float(), eps), megatron_sd["output_layer.weight"].float())
+    vocab = int(arch["vocab_size"])
+    if logits_m.shape[-1] > vocab:
+        logits_m = logits_m[..., :vocab]
 
     hh = F.embedding(input_ids, hf_sd["model.embed_tokens.weight"].float())
     for i in range(n_layers):
@@ -768,6 +787,7 @@ def export_hf_qwen3_dir(
                         os.fsync(tf.fileno())
                     copied_tok.append(fn)
 
+        raw_emb_rows = int(megatron_sd["embedding.word_embeddings.weight"].shape[0])
         total_params = sum(int(t.numel()) for t in hf_sd.values())
         total_bytes = weights_path.stat().st_size
         export_meta = {
@@ -777,6 +797,9 @@ def export_hf_qwen3_dir(
             "total_params": total_params,
             "weights_bytes": total_bytes,
             "weights_gib": round(total_bytes / (1024 ** 3), 3),
+            "vocab_size": cfg["vocab_size"],
+            "megatron_padded_vocab_size": raw_emb_rows,
+            "trimmed_vocab_padding_rows": raw_emb_rows - int(cfg["vocab_size"]),
             "rms_norm_eps": cfg["rms_norm_eps"],
             "rope_theta": cfg["rope_theta"],
             "copied_tokenizer_files": copied_tok,

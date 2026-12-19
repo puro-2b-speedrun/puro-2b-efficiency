@@ -153,6 +153,7 @@ if not tokens or not any(t.endswith("pretrain_gpt.py") for t in tokens):
 strip_with_val = {
     "--save", "--save-interval", "--non-persistent-save-interval",
     "--non-persistent-ckpt-type", "--non-persistent-global-ckpt-dir",
+    "--non-persistent-ckpt-num-to-keep",
     "--load", "--ckpt-format", "--ckpt-step", "--exit-interval",
     "--ddp-bucket-size",
 }
@@ -192,7 +193,7 @@ if [[ $DRY_RUN == 1 ]]; then
     _port=$((BASE_PORT + _idx))
     _raw_cmd=$(
       RECIPE=B STAGE=p1 MODE=fresh PRECISION=fp8 ATTENTION_BACKEND=flash \
-      PP_SIZE=2 PP_LAYOUT="$_layout" EMPTY_UNUSED_MEMORY_LEVEL=0 \
+      PP_SIZE=2 PP_LAYOUT="$_layout" MICRO_BATCH=2 SELECTIVE_RECOMPUTE=0 EMPTY_UNUSED_MEMORY_LEVEL=0 \
       LOG_INTERVAL="$LOG_INTERVAL" \
       PURO_BF16_COMM_ALLREDUCE="$_bf16" PURO_BF16_COMM_MAX_INFLIGHT="$_infl" \
       PURO_CPU_THD_METADATA="$PURO_CPU_THD_METADATA" PURO_TP1_FAST_BATCH="$PURO_TP1_FAST_BATCH" \
@@ -277,7 +278,7 @@ for _idx in "${!CASES[@]}"; do
 
   _raw_cmd=$(
     RECIPE=B STAGE=p1 MODE=fresh PRECISION=fp8 ATTENTION_BACKEND=flash \
-    PP_SIZE=2 PP_LAYOUT="$_layout" EMPTY_UNUSED_MEMORY_LEVEL=0 \
+    PP_SIZE=2 PP_LAYOUT="$_layout" MICRO_BATCH=2 SELECTIVE_RECOMPUTE=0 EMPTY_UNUSED_MEMORY_LEVEL=0 \
     LOG_INTERVAL="$LOG_INTERVAL" \
     PURO_BF16_COMM_ALLREDUCE="$_bf16" PURO_BF16_COMM_MAX_INFLIGHT="$_infl" \
     PURO_CPU_THD_METADATA="$PURO_CPU_THD_METADATA" PURO_TP1_FAST_BATCH="$PURO_TP1_FAST_BATCH" \
