@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Puro-2B 算力提效研究导览 — 架构稀疏化、数据课程与 32 GB 多机协同</title>
+<title>Puro-2B · RTX 5090 生产训练审计与 H100 中期原型归档</title>
 <style>
   :root {
     --paper: #FAF9F5;
@@ -118,9 +118,58 @@
     padding: 0 28px 96px;
   }
 
+  /* Production ledger and dated archive */
+  .production {
+    margin-top: 36px;
+    padding: 24px 28px 26px;
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    border-top: 3px solid var(--accent);
+  }
+  .production h1 {
+    font: 700 clamp(25px, 3.1vw, 36px)/1.3 var(--serif);
+    letter-spacing: -0.015em;
+    text-wrap: balance;
+    margin-bottom: 6px;
+  }
+  .production p { color: var(--ink-soft); font-size: 14px; }
+  .production .kicker { margin-bottom: 8px; }
+  .production dl {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    margin: 20px 0 16px;
+    padding: 15px 0;
+    border-block: 1px solid var(--rule);
+    gap: 16px;
+  }
+  .production dt { color: var(--ink-soft); font-size: 13px; }
+  .production dd { font: 600 28px/1.45 var(--mono); }
+  .production dd small { font-size: 12px; font-weight: 400; }
+  .production dl div:first-child dd { color: var(--accent); }
+  .production a {
+    display: inline-block;
+    margin-top: 14px;
+    font-weight: 600;
+    font-size: 14px;
+    color: var(--accent-deep);
+    text-underline-offset: 4px;
+  }
+  .production a:hover { color: var(--accent); }
+  .production, .hero { scroll-margin-top: 84px; }
+  @media (max-width: 860px) {
+    .topbar-inner { flex-direction: column; align-items: flex-start; gap: 6px; }
+    nav.sections { width: 100%; flex-wrap: nowrap; overflow-x: auto; gap: 16px; }
+    nav.sections a { flex-shrink: 0; }
+    .prov-col { min-width: 0; overflow-wrap: anywhere; }
+    .plate:has(> table.acad) { overflow-x: auto; }
+    .production { padding: 20px; margin-top: 22px; }
+    .production dl { grid-template-columns: 1fr; gap: 10px; }
+    .production, .hero { scroll-margin-top: 126px; }
+  }
+
   /* Hero section — editorial monograph opening */
   .hero {
-    padding: 58px 0 42px;
+    padding: 40px 0 42px;
     border-bottom: 1px solid var(--rule);
   }
   .kicker {
@@ -131,7 +180,7 @@
     color: var(--accent);
     margin-bottom: 14px;
   }
-  h1.title {
+  .hero .title {
     font-family: var(--serif);
     font-size: clamp(30px, 4.2vw, 44px);
     line-height: 1.2;
@@ -833,8 +882,9 @@
       <span class="brand-tag">SPEEDRUN · TOPIC 1</span>
     </div>
     <nav class="sections">
-      <a href="#overview">总览</a>
-      <a href="#architecture">原版架构与改动</a>
+      <a href="#production">生产审计</a>
+      <a href="#overview">中期归档</a>
+      <a href="#architecture">架构对照</a>
       <a href="#pillar1">支柱一 · MoE</a>
       <a href="#pillar2">支柱二 · 数据</a>
       <a href="#pillar3">支柱三 · 前沿</a>
@@ -845,14 +895,24 @@
 </header>
 
 <main>
+  <section class="production" id="production" aria-labelledby="production-title">
+    <div class="kicker"><time datetime="2026-12-20">2026-12-20</time> · Phase 1 · 16 × RTX 5090</div>
+    <h1 id="production-title">RTX 5090 生产训练与成本审计</h1>
+    <p>从 MoE 原型转向 Dense Puro-2B。第 1,451 至 3,128 步连续观测 8.161 小时，含在线验证和保存，零跳步、零 NaN。</p>
+    <dl>
+      <div><dt>双节点 P1 · 端到端实测</dt><dd>22,444 <small>tok/s/GPU</small></dd></div>
+      <div><dt>官方两阶段 · 综合吞吐复算</dt><dd>17,276 <small>tok/s/GPU</small></dd></div>
+      <div><dt>C+ 预算情景 · 预计节省</dt><dd>50.80% <small>GPU-h</small></dd></div>
+    </dl>
+    <p>官方分阶段使用 24 和 96 卡，两组吞吐之差不能直接归因于工程优化。若 C+ 的 860B 个训练位置全程按短测速度计算，再加 5% 用时，预计节省的卡时中，缩短训练贡献 <strong>39.21</strong> 个百分点，假设 P2 达到官方 P1 效率贡献 <strong>8.55</strong> 个百分点，其余 <strong>3.04</strong> 个百分点来自高于官方 P1 的效率假设。最终成本与 57.81% 质量目标均待验证。</p>
+    <a href="https://github.com/puro-2b-speedrun/puro-2b-efficiency/blob/main/results/RTX5090_PRODUCTION_REPORT.md">阅读生产实验报告与成本复算 <span aria-hidden="true">↗</span></a>
+  </section>
   <!-- HERO -->
   <section class="hero" id="overview">
-    <div class="kicker">Tsinghua IIIS · LLMs from Scratch (Fall 2026) · Technical Summary</div>
-    <h1 class="title">以约一半算力达到并超越 Puro-2B：<br>架构稀疏化、数据课程与 32 GB 多机协同</h1>
+    <div class="kicker">2026-12-09 – 2026-12-12 · Mid-term archive</div>
+    <h2 class="title">H100 中期原型归档</h2>
     <p class="subtitle">
-      原始 Puro-2B 在 RTX 5090 上消耗 22,514 GPU 小时，在 15 项基准上取得 57.81 均分。
-      针对 700 token/参数过训区间下稠密 FFN 计算占比高、Phase 1 数学/代码配比偏低以及 Phase 2 前半段数据密度不高三类主要开销，
-      本文整理 <strong>3 项核心改动</strong>及对应的实验与多机系统实测。
+      下方各节保留 12 月 9–12 日的 MoE、数据课程和多机原型研究。图中的 5090 卡时为当时的外推值，分数来自小规模代理训练。实际生产采用上方的稠密模型方案。
     </p>
 
     <div class="kpi-strip">
@@ -862,9 +922,9 @@
         <div class="kpi-sub">基线 22,514 RTX 5090 GPU-h</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">默认实证方案（Tier 1）</div>
+        <div class="kpi-label">中期预估（Tier 1）</div>
         <div class="kpi-val crimson">11,343 H</div>
-        <div class="kpi-sub">节省 -49.6% · 全注意无损 +0.36 pp</div>
+        <div class="kpi-sub">预计节省 49.6% · 代理对照 +0.36 pp</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">进阶方案预估（Tier 2 / 3）</div>
@@ -1178,7 +1238,7 @@
 
         <svg id="figSubMtp" viewBox="0 0 420 148" style="margin-top: 14px;"></svg>
         <div class="plate-caption" id="mtpCaption">
-          <strong>实测与对照：</strong> ① <strong>速度与显存：</strong> 0.6B 将 MTP 步时开销降低 <strong>-64.7%</strong>（<code>+29.5%→+10.4%</code>）并节省 <strong>-13.6 GB</strong> 显存；真 2B 跨机 <code>PP=4</code>（<code>64577</code>）减少 <strong>-613 ms/step (-48.7% 开销)</strong>，并将最坏 <code>DP=1</code> 显存从 <strong><code>32.75 GB</code> (OOM) 降至 <code>31.15 GB</code> (&lt;32 GB)</strong>。② <strong>随机采样对照（64,464 题）：</strong> 同 25% 算力下，<strong>难词 Mix 在 6/6 项指标上均高于随机采样</strong>（Avg15 <code>28.35% vs 28.04%</code> <strong>+0.31 pp</strong>，MC-4 <code>2.38% vs 1.52%</code> <strong>+56.6% rel</strong>），推理阶段 <strong>0% 额外开销</strong>。
+          <strong>实测与对照：</strong> ① <strong>速度与显存：</strong> 0.6B 将 MTP 步时开销降低 <strong>-64.7%</strong>（<code>+29.5%→+10.4%</code>）并节省 <strong>-13.6 GB</strong> 显存；真 2B 跨机 <code>PP=4</code>减少 <strong>-613 ms/step (-48.7% 开销)</strong>，并将最坏 <code>DP=1</code> 显存从 <strong><code>32.75 GB</code> (OOM) 降至 <code>31.15 GB</code> (&lt;32 GB)</strong>。② <strong>随机采样对照（64,464 题）：</strong> 同 25% 算力下，<strong>难词 Mix 在 6/6 项指标上均高于随机采样</strong>（Avg15 <code>28.35% vs 28.04%</code> <strong>+0.31 pp</strong>，MC-4 <code>2.38% vs 1.52%</code> <strong>+56.6% rel</strong>），推理阶段 <strong>0% 额外开销</strong>。
         </div>
       </div>
     </div>
@@ -1290,7 +1350,7 @@
           <text x="230" y="75" font-size="10" fill="#1D4ED8" font-weight="600" class="svg-mono">24.10% (0.00!)</text>
         </svg>
         <p>严格同前缀的 Quartet-II（E2M1 + H16 + 随机舍入反向）门控测试表明：全程 NVFP4 下降 <code>-0.17 pp</code>；末尾 20% 切回原生 FP8 仅 50 步即可恢复至 <strong>0.00 pp 零掉点</strong>。</p>
-        <div class="diag-verdict">定位：列为 5090 首日验证项（Tier 3，~8,600 H）</div>
+        <div class="diag-verdict">中期列为 Tier 3，后续原生测试未通过</div>
       </div>
     </div>
 
@@ -1299,7 +1359,7 @@
       <div class="plate-head">
         <div class="plate-title"><span class="fig-id">RISK &amp; SCOPE</span>规模外推边界说明与应对预案（真 2B ~17B 代理对照 → 全量 1.4T）</div>
       </div>
-      <div class="provenance-strip" style="margin-top: 0; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));">
+      <div class="provenance-strip" style="margin-top: 0; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));">
         <div class="prov-col">
           <h4>1. MoE 容量与高过训（TPP）验证</h4>
           <p>
@@ -1381,7 +1441,7 @@
             <td>在 Tier 2 基础上叠加 Blackwell 原生 TE Hybrid 80% NVFP4 → 20% FP8</td>
             <td class="num">~8,600 H</td>
             <td class="num">-61.8%</td>
-            <td>配对门控 0.00 pp 已验证；待 5090 首日 500 步实测放行</td>
+            <td>中期模拟差 0.00 pp，后续原生测试未通过</td>
           </tr>
         </tbody>
       </table>
