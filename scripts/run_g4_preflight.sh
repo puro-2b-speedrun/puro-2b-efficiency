@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Generic Multi-Node Gate G4 Preflight Runner for Dense Puro-2B on RTX 5090 Clusters.
 #
-# Runs Astra's exact Gate G4.1 multi-node topology & communication sweep at real production
+# Runs Astra's prioritized Gate G4.1 multi-node topology & communication sweep at real production
 # GBS=1536, MBS=2, PP=2, FA2 (NVTE_FLASH_ATTN_V4=0), native allocator, with per-node
 # nvidia-smi driver-free VRAM telemetry and per-node FlashAttention version verification:
-#   - M1: Et*16|t*12L, FP32 comm (baseline)
-#   - M2: Et*16|t*12L, 2-slot BF16 comm (primary candidate)
-#   - M3: Et*17|t*11L, 2-slot BF16 comm (challenger)
-#   - Optional bucket sweep (BUCKET_SWEEP=1): 25M and 64M DDP bucket sizes on 16|12 2-slot BF16
+#   - G4-1: Et*16|t*12L, 2-slot BF16 comm, 0L recompute (production fallback)
+#   - G4-2: Et*17|t*11L, 1-slot BF16 comm, 1L block recompute (primary B3 candidate)
+#   - G4-3: Et*17|t*11L, 1-slot BF16 comm, 0L recompute (fastest if VRAM >= 1.5 GiB at DP32/48)
+#   - G4-4: Et*17|t*11L, 1-slot BF16 comm, 1L block recompute, NO_BATCH_P2P_SYNC=1 (isolated challenger)
+#   - Optional EXTENDED_SWEEP=1: adds G4-5 (18|10 1L-rec) and G4-6 (18|10 2L-rec)
+#   - Optional BUCKET_SWEEP=1: 25M and 64M DDP bucket sizes on 17|11 1L-rec 1-slot BF16
 #
 # Safety & fairness guarantees:
 #   - Speed-only sweep: strips ALL --save/--load/--ckpt-* flags before launching pretrain_gpt.py
@@ -43,7 +45,7 @@ LOG_INTERVAL=${LOG_INTERVAL:-1}
 TIMING_LOG_LEVEL=${TIMING_LOG_LEVEL:-0}
 PURO_CPU_THD_METADATA=${PURO_CPU_THD_METADATA:-0}
 PURO_TP1_FAST_BATCH=${PURO_TP1_FAST_BATCH:-0}
-PURO_NO_BATCH_P2P_SYNC=${PURO_NO_BATCH_P2P_SYNC:-0}
+EXTENDED_SWEEP=${EXTENDED_SWEEP:-0}
 BUCKET_SWEEP=${BUCKET_SWEEP:-0}
 DRY_RUN=${DRY_RUN:-0}
 PYTHON_BIN=${PYTHON_BIN:-python3}
@@ -62,7 +64,7 @@ done
 for _bpair in \
   "PURO_CPU_THD_METADATA:$PURO_CPU_THD_METADATA" \
   "PURO_TP1_FAST_BATCH:$PURO_TP1_FAST_BATCH" \
-  "PURO_NO_BATCH_P2P_SYNC:$PURO_NO_BATCH_P2P_SYNC" \
+  "EXTENDED_SWEEP:$EXTENDED_SWEEP" \
   "BUCKET_SWEEP:$BUCKET_SWEEP" \
   "DRY_RUN:$DRY_RUN"; do
   _bk="${_bpair%%:*}"
@@ -97,7 +99,7 @@ if (( TIMING_LOG_LEVEL < 0 || TIMING_LOG_LEVEL > 2 )); then
   echo "[run_g4_preflight] ERROR: TIMING_LOG_LEVEL must be 0, 1, or 2 (got $TIMING_LOG_LEVEL)" >&2
   exit 2
 fi
-if [[ $MASTER_ADDR == "127.0.0.1" || $MASTER_ADDR == "localhost" ]]; then
+if [[ $MASTER_ADDR == "localhost" || $MASTER_ADDR == "::1" || $MASTER_ADDR == "[::1]" || $MASTER_ADDR =~ ^127\. ]]; then
   echo "[run_g4_preflight] ERROR: Multi-node G4 requires non-loopback MASTER_ADDR (got $MASTER_ADDR)" >&2
   exit 2
 fi
@@ -119,15 +121,25 @@ if [[ ! -f "$LAUNCHER" ]]; then
   exit 2
 fi
 
+# Format: name|p0|p1|bf16_wire|bf16_slots|block_recomp_layers|no_batch_p2p_sync|ddp_bucket_size
+# Per-case no_batch_p2p_sync treatment is hardcoded (0 baseline, 1 ONLY on G4_4) so inherited env
+# can never silently contaminate the isolated P2P synchronization comparison.
 CASES=(
-  "M1_16_12_fp32comm|Et*16|t*12L|0|2|0"
-  "M2_16_12_bf16d2|Et*16|t*12L|1|2|0"
-  "M3_17_11_bf16d2|Et*17|t*11L|1|2|0"
+  "G4_1_16_12_bf16s2|Et*16|t*12L|1|2|0|0|0"
+  "G4_2_17_11_1Lrec_bf16s1|Et*17|t*11L|1|1|1|0|0"
+  "G4_3_17_11_0Lrec_bf16s1|Et*17|t*11L|1|1|0|0|0"
+  "G4_4_17_11_1Lrec_bf16s1_nop2p|Et*17|t*11L|1|1|1|1|0"
 )
+if [[ $EXTENDED_SWEEP == 1 ]]; then
+  CASES+=(
+    "G4_5_18_10_1Lrec_bf16s1|Et*18|t*10L|1|1|1|0|0"
+    "G4_6_18_10_2Lrec_bf16s1|Et*18|t*10L|1|1|2|0|0"
+  )
+fi
 if [[ $BUCKET_SWEEP == 1 ]]; then
   CASES+=(
-    "M2b_16_12_bf16d2_b25m|Et*16|t*12L|1|2|25000000"
-    "M2c_16_12_bf16d2_b64m|Et*16|t*12L|1|2|64000000"
+    "G4_b25m_17_11_1Lrec_bf16s1|Et*17|t*11L|1|1|1|0|25000000"
+    "G4_b64m_17_11_1Lrec_bf16s1|Et*17|t*11L|1|1|1|0|64000000"
   )
 fi
 
@@ -188,16 +200,16 @@ PY
 if [[ $DRY_RUN == 1 ]]; then
   echo "G4_PREFLIGHT DRY_RUN NNODES=$NNODES NGPU=$NGPU NODE_RANK=$NODE_RANK DP=$DP_SIZE STEPS=$STEPS TIMING_LOG_LEVEL=$TIMING_LOG_LEVEL CASES=${#CASES[@]}"
   for _idx in "${!CASES[@]}"; do
-    IFS='|' read -r _name _p0 _p1 _bf16 _infl _bkt <<< "${CASES[$_idx]}"
+    IFS='|' read -r _name _p0 _p1 _bf16 _infl _rec _nop2p _bkt <<< "${CASES[$_idx]}"
     _layout="${_p0}|${_p1}"
     _port=$((BASE_PORT + _idx))
     _raw_cmd=$(
       RECIPE=B STAGE=p1 MODE=fresh PRECISION=fp8 ATTENTION_BACKEND=flash \
-      PP_SIZE=2 PP_LAYOUT="$_layout" MICRO_BATCH=2 SELECTIVE_RECOMPUTE=0 EMPTY_UNUSED_MEMORY_LEVEL=0 \
+      PP_SIZE=2 PP_LAYOUT="$_layout" MICRO_BATCH=2 SELECTIVE_RECOMPUTE=0 BLOCK_RECOMPUTE_LAYERS="$_rec" EMPTY_UNUSED_MEMORY_LEVEL=0 \
       LOG_INTERVAL="$LOG_INTERVAL" \
       PURO_BF16_COMM_ALLREDUCE="$_bf16" PURO_BF16_COMM_MAX_INFLIGHT="$_infl" \
       PURO_CPU_THD_METADATA="$PURO_CPU_THD_METADATA" PURO_TP1_FAST_BATCH="$PURO_TP1_FAST_BATCH" \
-      PURO_NO_BATCH_P2P_SYNC="$PURO_NO_BATCH_P2P_SYNC" \
+      PURO_NO_BATCH_P2P_SYNC="$_nop2p" \
       NNODES="$NNODES" NGPU="$NGPU" NODE_RANK="$NODE_RANK" \
       MASTER_ADDR="$MASTER_ADDR" MASTER_PORT="$_port" \
       PURO_MEGATRON_ROOT="$PURO_MEGATRON_ROOT" DATA_ROOT="$DATA_ROOT" \
@@ -209,7 +221,7 @@ if [[ $DRY_RUN == 1 ]]; then
       echo "[run_g4_preflight] ERROR: Failed to sanitize launcher command for ${_name}" >&2
       exit 2
     fi
-    echo "  case[$_idx]: name=$_name layout=${_layout} bf16=$_bf16 inflight=$_infl bucket=$_bkt port=${_port} argv_len=${#_sanitized_argv[@]}"
+    echo "  case[$_idx]: name=$_name layout=${_layout} bf16=$_bf16 inflight=$_infl rec=$_rec nop2p=$_nop2p bucket=$_bkt port=${_port} argv_len=${#_sanitized_argv[@]}"
     printf '    cmd:'
     printf ' %q' "${_sanitized_argv[@]}"
     printf '\n'
@@ -267,22 +279,22 @@ stop_vram_mon() {
 trap stop_vram_mon EXIT
 
 for _idx in "${!CASES[@]}"; do
-  IFS='|' read -r _name _p0 _p1 _bf16 _infl _bkt <<< "${CASES[$_idx]}"
+  IFS='|' read -r _name _p0 _p1 _bf16 _infl _rec _nop2p _bkt <<< "${CASES[$_idx]}"
   _layout="${_p0}|${_p1}"
   _port=$((BASE_PORT + _idx))
   _run_dir="/tmp/puro_g4_${_name}_r${NODE_RANK}"
   rm -rf "$_run_dir" && mkdir -p "${_run_dir}/tb" "${_run_dir}/data_cache"
 
-  echo "[G4 node=${NODE_RANK}/${NNODES}] Starting ${_name} layout=${_layout} bf16=${_bf16} inflight=${_infl} bucket=${_bkt} port=${_port} timing_lvl=${TIMING_LOG_LEVEL}"
+  echo "[G4 node=${NODE_RANK}/${NNODES}] Starting ${_name} layout=${_layout} bf16=${_bf16} inflight=${_infl} rec=${_rec} nop2p=${_nop2p} bucket=${_bkt} port=${_port} timing_lvl=${TIMING_LOG_LEVEL}"
   start_vram_mon "${OUT_DIR}/${_name}_node${NODE_RANK}.vram.csv"
 
   _raw_cmd=$(
     RECIPE=B STAGE=p1 MODE=fresh PRECISION=fp8 ATTENTION_BACKEND=flash \
-    PP_SIZE=2 PP_LAYOUT="$_layout" MICRO_BATCH=2 SELECTIVE_RECOMPUTE=0 EMPTY_UNUSED_MEMORY_LEVEL=0 \
+    PP_SIZE=2 PP_LAYOUT="$_layout" MICRO_BATCH=2 SELECTIVE_RECOMPUTE=0 BLOCK_RECOMPUTE_LAYERS="$_rec" EMPTY_UNUSED_MEMORY_LEVEL=0 \
     LOG_INTERVAL="$LOG_INTERVAL" \
     PURO_BF16_COMM_ALLREDUCE="$_bf16" PURO_BF16_COMM_MAX_INFLIGHT="$_infl" \
     PURO_CPU_THD_METADATA="$PURO_CPU_THD_METADATA" PURO_TP1_FAST_BATCH="$PURO_TP1_FAST_BATCH" \
-    PURO_NO_BATCH_P2P_SYNC="$PURO_NO_BATCH_P2P_SYNC" \
+    PURO_NO_BATCH_P2P_SYNC="$_nop2p" \
     NNODES="$NNODES" NGPU="$NGPU" NODE_RANK="$NODE_RANK" \
     MASTER_ADDR="$MASTER_ADDR" MASTER_PORT="$_port" \
     PURO_MEGATRON_ROOT="$PURO_MEGATRON_ROOT" DATA_ROOT="$DATA_ROOT" \
@@ -306,7 +318,7 @@ for _idx in "${!CASES[@]}"; do
   export PURO_BF16_COMM_MAX_INFLIGHT="$_infl"
   export PURO_CPU_THD_METADATA="$PURO_CPU_THD_METADATA"
   export PURO_TP1_FAST_BATCH="$PURO_TP1_FAST_BATCH"
-  export PURO_NO_BATCH_P2P_SYNC="$PURO_NO_BATCH_P2P_SYNC"
+  export PURO_NO_BATCH_P2P_SYNC="$_nop2p"
   export PYTORCH_ALLOC_CONF="backend:native,expandable_segments:False"
   export NVTE_FLASH_ATTN_V4=0
   unset PYTORCH_CUDA_ALLOC_CONF NVTE_FLASH_ATTN NVTE_FUSED_ATTN NVTE_UNFUSED_ATTN || true

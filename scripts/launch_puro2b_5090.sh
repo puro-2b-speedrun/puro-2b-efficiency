@@ -5,7 +5,8 @@
 #   RECIPE=A      (Safe):              439.38B P1 + 560.00B P2 =   999.38B total
 #   RECIPE=B+|B_PLUS (Quality Ins.):   350.00B P1 + 660.00B P2 = 1,010.00B total
 #   RECIPE=B      (Primary):           350.00B P1 + 576.55B P2 =   926.55B total
-#   RECIPE=C      (Moonshot):          310.00B P1 + 530.00B P2 =   840.00B total
+#   RECIPE=C+|C_PLUS (-50% Moonshot):  310.00B P1 + 550.00B P2 =   860.00B total
+#   RECIPE=C      (Aggressive -50%):   310.00B P1 + 530.00B P2 =   840.00B total
 #
 # Explicit stage x mode lifecycle:
 #   STAGE=p1  MODE=fresh|resume
@@ -46,6 +47,10 @@ NODE_RANK=${NODE_RANK:-0}
 MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
 MASTER_PORT=${MASTER_PORT:-29500}
 SELECTIVE_RECOMPUTE=${SELECTIVE_RECOMPUTE:-0}
+BLOCK_RECOMPUTE_LAYERS=${BLOCK_RECOMPUTE_LAYERS:-0}
+CMA_POLICY=${CMA_POLICY:-official_lr}
+ALLOW_CUSTOM_CKPT_PATHS=${ALLOW_CUSTOM_CKPT_PATHS:-0}
+P1_STOP_STEP=${P1_STOP_STEP:-}
 EMPTY_UNUSED_MEMORY_LEVEL=${EMPTY_UNUSED_MEMORY_LEVEL:-0}
 ATTENTION_BACKEND=${ATTENTION_BACKEND:-flash}
 LOG_INTERVAL=${LOG_INTERVAL:-1}
@@ -112,12 +117,32 @@ if (( GLOBAL_BATCH % (DP_SIZE * MICRO_BATCH) != 0 )); then
   echo "[launch_puro2b_5090] ERROR: GLOBAL_BATCH=$GLOBAL_BATCH not divisible by DP*MBS=$((DP_SIZE * MICRO_BATCH)) (WORLD_SIZE=$WORLD_SIZE, PP=$PP_SIZE)" >&2
   exit 2
 fi
-if (( NNODES > 1 )) && [[ $MASTER_ADDR == "127.0.0.1" || $MASTER_ADDR == "localhost" ]]; then
+if (( NNODES > 1 )) && [[ $MASTER_ADDR == "localhost" || $MASTER_ADDR == "::1" || $MASTER_ADDR == "[::1]" || $MASTER_ADDR =~ ^127\. ]]; then
   echo "[launch_puro2b_5090] ERROR: Multinode launch (NNODES=$NNODES) requires non-loopback MASTER_ADDR (got $MASTER_ADDR)" >&2
   exit 2
 fi
 if [[ ! $EMPTY_UNUSED_MEMORY_LEVEL =~ ^[012]$ ]]; then
   echo "[launch_puro2b_5090] ERROR: EMPTY_UNUSED_MEMORY_LEVEL must be 0, 1, or 2 (got $EMPTY_UNUSED_MEMORY_LEVEL)" >&2
+  exit 2
+fi
+if [[ ! $SELECTIVE_RECOMPUTE =~ ^[01]$ ]]; then
+  echo "[launch_puro2b_5090] ERROR: SELECTIVE_RECOMPUTE must be 0 or 1 (got '$SELECTIVE_RECOMPUTE')" >&2
+  exit 2
+fi
+if [[ ! $BLOCK_RECOMPUTE_LAYERS =~ ^[012]$ ]]; then
+  echo "[launch_puro2b_5090] ERROR: BLOCK_RECOMPUTE_LAYERS must be 0, 1, or 2 (got '$BLOCK_RECOMPUTE_LAYERS')" >&2
+  exit 2
+fi
+if (( BLOCK_RECOMPUTE_LAYERS > 0 && SELECTIVE_RECOMPUTE == 1 )); then
+  echo "[launch_puro2b_5090] ERROR: BLOCK_RECOMPUTE_LAYERS=$BLOCK_RECOMPUTE_LAYERS and SELECTIVE_RECOMPUTE=1 are mutually exclusive" >&2
+  exit 2
+fi
+if [[ $CMA_POLICY != legacy && $CMA_POLICY != official_lr ]]; then
+  echo "[launch_puro2b_5090] ERROR: Unsupported CMA_POLICY='$CMA_POLICY' (expected legacy or official_lr)" >&2
+  exit 2
+fi
+if [[ ! $ALLOW_CUSTOM_CKPT_PATHS =~ ^[01]$ ]]; then
+  echo "[launch_puro2b_5090] ERROR: ALLOW_CUSTOM_CKPT_PATHS must be 0 or 1 (got '$ALLOW_CUSTOM_CKPT_PATHS')" >&2
   exit 2
 fi
 case "$ATTENTION_BACKEND" in
@@ -228,8 +253,8 @@ export PURO_BF16_COMM_ALLREDUCE="${PURO_BF16_COMM_ALLREDUCE:-0}"
 export PURO_BF16_COMM_MAX_INFLIGHT="${PURO_BF16_COMM_MAX_INFLIGHT:-2}"
 export PURO_CPU_THD_METADATA="${PURO_CPU_THD_METADATA:-0}"
 export PURO_TP1_FAST_BATCH="${PURO_TP1_FAST_BATCH:-0}"
-if [[ ! $PURO_CPU_THD_METADATA =~ ^[01]$ || ! $PURO_TP1_FAST_BATCH =~ ^[01]$ ]]; then
-  echo "[launch_puro2b_5090] ERROR: PURO_CPU_THD_METADATA and PURO_TP1_FAST_BATCH must be 0 or 1" >&2
+if [[ ! $PURO_BF16_COMM_ALLREDUCE =~ ^[01]$ || ! $PURO_NO_BATCH_P2P_SYNC =~ ^[01]$ || ! $PURO_CPU_THD_METADATA =~ ^[01]$ || ! $PURO_TP1_FAST_BATCH =~ ^[01]$ ]]; then
+  echo "[launch_puro2b_5090] ERROR: PURO_BF16_COMM_ALLREDUCE, PURO_NO_BATCH_P2P_SYNC, PURO_CPU_THD_METADATA, and PURO_TP1_FAST_BATCH must be 0 or 1" >&2
   exit 2
 fi
 # Prevent stale NVTE_*_ATTN overrides from conflicting with Megatron --attention-backend.
@@ -260,10 +285,12 @@ case "$RECIPE" in
     P1_SAMPLES=107271168
     P1_TERM_LR="0.00103847632916"
     P2_SAMPLES=136717824
+    P2_LR_DECAY_SAMPLES_COOL=134051328
     TOTAL_STEPS=158847
     TOTAL_SAMPLES=243988992
     CMA_ENTRY_STEP=154500
-    CMA_CONST_LR="6.022847805122e-05"
+    CMA_CONST_LR_LEGACY="6.022847805122e-05"
+    CMA_CONST_LR_COOL="4.076955868869541e-05"
     P2_ORDER="${ORDER_ROOT}/v1_p2_5090_compressed/p2_trans44b_term200b_tot560b_order.npy"
     P2_ORDER_SHA256="10e3eba62cc6aa5d2fe97111af890d92fcf0b0c62aa57f7872b312080c80ca70"
     ;;
@@ -273,10 +300,12 @@ case "$RECIPE" in
     P1_SAMPLES=85449216
     P1_TERM_LR="0.00110332883263"
     P2_SAMPLES=161132544
+    P2_LR_DECAY_SAMPLES_COOL=158631936
     TOTAL_STEPS=160535
     TOTAL_SAMPLES=246581760
     CMA_ENTRY_STEP=156000
-    CMA_CONST_LR="5.726460626849476e-05"
+    CMA_CONST_LR_LEGACY="5.726460626849476e-05"
+    CMA_CONST_LR_COOL="4.077488396591488e-05"
     P2_ORDER="${ORDER_ROOT}/v1_p2_5090_compressed/p2_trans44b_term200b_tot660b_order.npy"
     P2_ORDER_SHA256="f18659eed7e0a14b9f49d1d113becaa9bf3214dbfbbf9992973dc68f2f50a5f5"
     ;;
@@ -286,12 +315,29 @@ case "$RECIPE" in
     P1_SAMPLES=85449216
     P1_TERM_LR="0.00110332883263"
     P2_SAMPLES=140759040
+    P2_LR_DECAY_SAMPLES_COOL=137295360
     TOTAL_STEPS=147271
     TOTAL_SAMPLES=226208256
     CMA_ENTRY_STEP=142500
-    CMA_CONST_LR="6.692134286874e-05"
+    CMA_CONST_LR_LEGACY="6.692134286874e-05"
+    CMA_CONST_LR_COOL="4.077491014045268e-05"
     P2_ORDER="${ORDER_ROOT}/v1_p2_5090_compressed/p2_trans44b_term200b_tot577b_order.npy"
     P2_ORDER_SHA256="03f24caa5803954d789c274cb9037b93ff0a4b5bba64927ba305ba899a7a0bee"
+    ;;
+  C+|C_PLUS)
+    RECIPE_TAG="Cplus"
+    P1_STEPS=49273
+    P1_SAMPLES=75683328
+    P1_TERM_LR="0.00114107377501"
+    P2_SAMPLES=134277120
+    P2_LR_DECAY_SAMPLES_COOL=130622976
+    TOTAL_STEPS=136693
+    TOTAL_SAMPLES=209960448
+    CMA_ENTRY_STEP=132000
+    CMA_CONST_LR_LEGACY="7.071984930363131e-05"
+    CMA_CONST_LR_COOL="4.077697481654596e-05"
+    P2_ORDER="${ORDER_ROOT}/v1_p2_5090_compressed/p2_trans44b_term200b_tot550b_order.npy"
+    P2_ORDER_SHA256="663ed45243ef1d2a347164c117d969fb42670560b6b6b792a90059bb1f0f39b1"
     ;;
   C)
     RECIPE_TAG="C"
@@ -299,18 +345,48 @@ case "$RECIPE" in
     P1_SAMPLES=75683328
     P1_TERM_LR="0.00114107377501"
     P2_SAMPLES=129394176
+    P2_LR_DECAY_SAMPLES_COOL=125885952
     TOTAL_STEPS=133514
     TOTAL_SAMPLES=205077504
     CMA_ENTRY_STEP=129000
-    CMA_CONST_LR="7.060786339664e-05"
+    CMA_CONST_LR_LEGACY="7.060786339664e-05"
+    CMA_CONST_LR_COOL="4.077582779107360e-05"
     P2_ORDER="${ORDER_ROOT}/v1_p2_5090_compressed/p2_trans44b_term200b_tot530b_order.npy"
     P2_ORDER_SHA256="f6db92548b1200d67ac9418ef57ca4818bd7bb3e0ac379b890ebe8ff05056680"
     ;;
   *)
-    echo "[launch_puro2b_5090] ERROR: Unknown RECIPE=$RECIPE (expected A, B+, B_PLUS, B, or C)" >&2
+    echo "[launch_puro2b_5090] ERROR: Unknown RECIPE=$RECIPE (expected A, B+, B_PLUS, B, C+, C_PLUS, or C)" >&2
     exit 2
     ;;
 esac
+
+if [[ $CMA_POLICY == official_lr ]]; then
+  P2_LR_DECAY_SAMPLES="$P2_LR_DECAY_SAMPLES_COOL"
+  CMA_CONST_LR="$CMA_CONST_LR_COOL"
+  POLICY_SUFFIX="_cool"
+else
+  P2_LR_DECAY_SAMPLES="$P2_SAMPLES"
+  CMA_CONST_LR="$CMA_CONST_LR_LEGACY"
+  POLICY_SUFFIX=""
+fi
+
+# Optional bounded Phase-1 stop step (e.g. 2h dev backfill P1_STOP_STEP=1150) — changes ONLY --exit-interval!
+P1_EXIT_STEP="$P1_STEPS"
+if [[ -n $P1_STOP_STEP ]]; then
+  if [[ $STAGE != p1 ]]; then
+    echo "[launch_puro2b_5090] ERROR: P1_STOP_STEP is only permitted for STAGE=p1 (got STAGE=$STAGE P1_STOP_STEP=$P1_STOP_STEP)" >&2
+    exit 2
+  fi
+  if [[ ! $P1_STOP_STEP =~ ^[1-9][0-9]*$ ]]; then
+    echo "[launch_puro2b_5090] ERROR: P1_STOP_STEP must be a canonical positive integer (got '$P1_STOP_STEP')" >&2
+    exit 2
+  fi
+  if (( P1_STOP_STEP > P1_STEPS )); then
+    echo "[launch_puro2b_5090] ERROR: P1_STOP_STEP=$P1_STOP_STEP exceeds RECIPE=$RECIPE P1_STEPS=$P1_STEPS" >&2
+    exit 2
+  fi
+  P1_EXIT_STEP="$P1_STOP_STEP"
+fi
 
 # Validate CKPT_STEP contract (canonical decimal, prevents octal & cross-recipe mismatch!)
 if [[ -n ${CKPT_STEP:-} ]]; then
@@ -341,7 +417,7 @@ case "$STAGE" in
     DEFAULT_SAVE="${RUN_DIR}/ckpt_p1"
     ;;
   p2)
-    DEFAULT_SAVE="${RUN_DIR}/ckpt_p2_${RECIPE_TAG}"
+    DEFAULT_SAVE="${RUN_DIR}/ckpt_p2_${RECIPE_TAG}${POLICY_SUFFIX}"
     if [[ $MODE == transition ]]; then
       DEFAULT_LOAD="${RUN_DIR}/ckpt_p1"
     else
@@ -349,9 +425,9 @@ case "$STAGE" in
     fi
     ;;
   cma)
-    DEFAULT_SAVE="${RUN_DIR}/ckpt_cma_${RECIPE_TAG}"
+    DEFAULT_SAVE="${RUN_DIR}/ckpt_cma_${RECIPE_TAG}${POLICY_SUFFIX}"
     if [[ $MODE == transition ]]; then
-      DEFAULT_LOAD="${RUN_DIR}/ckpt_p2_${RECIPE_TAG}"
+      DEFAULT_LOAD="${RUN_DIR}/ckpt_p2_${RECIPE_TAG}${POLICY_SUFFIX}"
     else
       DEFAULT_LOAD="${DEFAULT_SAVE}"
     fi
@@ -360,8 +436,17 @@ esac
 LOAD_PATH="${LOAD_PATH:-$DEFAULT_LOAD}"
 SAVE_PATH="${SAVE_PATH:-$DEFAULT_SAVE}"
 
+# Enforce strict recipe/CMA-policy checkpoint root isolation on P2/CMA (P1 backup overrides stay permitted)
+if [[ ($STAGE == p2 || $STAGE == cma) && $ALLOW_CUSTOM_CKPT_PATHS != 1 ]]; then
+  if [[ "${LOAD_PATH%/}" != "${DEFAULT_LOAD%/}" || "${SAVE_PATH%/}" != "${DEFAULT_SAVE%/}" ]]; then
+    echo "[launch_puro2b_5090] ERROR: Custom LOAD_PATH/SAVE_PATH override rejected for STAGE=$STAGE (expected LOAD=$DEFAULT_LOAD SAVE=$DEFAULT_SAVE; set ALLOW_CUSTOM_CKPT_PATHS=1 for authorized migration)" >&2
+    exit 2
+  fi
+fi
+
 # Helper: resolve max committed step AND its root dir across persistent & non_persistent trackers.
 # Fails closed (returns non-zero) on malformed tracker files!
+# On equal step ties, Megatron checkpointing.py selects non_persistent, so use >= in persistent->non_persistent order.
 _RESOLVED_STEP=0
 _RESOLVED_CKPT_DIR=""
 resolve_latest_tracker() {
@@ -376,7 +461,7 @@ resolve_latest_tracker() {
         echo "[launch_puro2b_5090] ERROR: Malformed tracker file $tf (content='$raw')" >&2
         return 2
       fi
-      if (( s > max_s )); then
+      if (( s >= max_s )); then
         max_s=$s
         best_dir="$base/iter_$(printf '%07d' "$s")"
       fi
@@ -387,8 +472,33 @@ resolve_latest_tracker() {
   return 0
 }
 
+# Helper: resolve exact checkpoint directory Megatron loads for explicit --ckpt-step transitions.
+# Per Puro-Megatron checkpointing.py:1225-1249, Megatron selects non_persistent when its tracker
+# equals the requested --ckpt-step; fails closed on malformed non_persistent tracker files!
+_RESOLVED_STEP_DIR=""
+resolve_explicit_step_dir() {
+  local dir="$1" target_step="$2" np_tf raw np_s
+  np_tf="$dir/non_persistent/latest_checkpointed_iteration.txt"
+  if [[ -f "$np_tf" ]]; then
+    raw=$(cat "$np_tf")
+    if [[ $raw =~ ^[[:space:]]*([1-9][0-9]*)[[:space:]]*$ ]]; then
+      np_s="${BASH_REMATCH[1]}"
+    else
+      echo "[launch_puro2b_5090] ERROR: Malformed non_persistent tracker file $np_tf (content='$raw')" >&2
+      return 2
+    fi
+    if (( np_s == target_step )); then
+      _RESOLVED_STEP_DIR="$dir/non_persistent/iter_$(printf '%07d' "$target_step")"
+      return 0
+    fi
+  fi
+  _RESOLVED_STEP_DIR="$dir/iter_$(printf '%07d' "$target_step")"
+  return 0
+}
+
 verify_ckpt_dir_integrity() {
   local ckpt_dir="$1"
+  shift
   if [[ ! -d "$ckpt_dir" ]]; then
     echo "[launch_puro2b_5090] ERROR: Checkpoint directory missing: $ckpt_dir" >&2
     return 2
@@ -404,8 +514,9 @@ verify_ckpt_dir_integrity() {
     echo "[launch_puro2b_5090] ERROR: Python interpreter required for checkpoint verification" >&2
     return 2
   fi
-  "$py_bin" "$guard_py" --verify-ckpt "$ckpt_dir" || {
-    echo "[launch_puro2b_5090] ERROR: Checkpoint failed full DCP/CRC integrity verification: $ckpt_dir" >&2
+  PYTHONPATH="${PURO_MEGATRON_ROOT}${PYTHONPATH:+:$PYTHONPATH}" \
+    "$py_bin" "$guard_py" --verify-ckpt "$ckpt_dir" "$@" || {
+    echo "[launch_puro2b_5090] ERROR: Checkpoint failed full DCP/CRC/metadata verification: $ckpt_dir" >&2
     return 2
   }
   return 0
@@ -476,7 +587,13 @@ optimizer_args=(
   --use-tp-pp-dp-mapping
 )
 
-if [[ $SELECTIVE_RECOMPUTE == 1 ]]; then
+if (( BLOCK_RECOMPUTE_LAYERS > 0 )); then
+  optimizer_args+=(
+    --recompute-granularity full
+    --recompute-method block
+    --recompute-num-layers "$BLOCK_RECOMPUTE_LAYERS"
+  )
+elif (( SELECTIVE_RECOMPUTE == 1 )); then
   optimizer_args+=(--recompute-granularity selective --recompute-modules core_attn)
 fi
 if (( EMPTY_UNUSED_MEMORY_LEVEL > 0 )); then
@@ -534,7 +651,7 @@ case "$STAGE" in
       --lr-decay-style power
       --lr-power-decay-samples 1536000
       --lr-power-exponent 0.5
-      --exit-interval "$P1_STEPS"
+      --exit-interval "$P1_EXIT_STEP"
       --diag-interval 100
       --save-interval 2500
       --non-persistent-save-interval 500
@@ -556,7 +673,7 @@ case "$STAGE" in
       --min-lr 1e-5
       --lr-decay-style linear
       --lr-warmup-samples 0
-      --lr-decay-samples "$P2_SAMPLES"
+      --lr-decay-samples "$P2_LR_DECAY_SAMPLES"
       --phase-transition-iterations "$P1_STEPS"
       --exit-interval "$CMA_ENTRY_STEP"
       --diag-interval 100
@@ -588,7 +705,7 @@ case "$STAGE" in
       --min-lr "$CMA_CONST_LR"
       --lr-decay-style constant
       --lr-warmup-samples 0
-      --lr-decay-samples "$P2_SAMPLES"
+      --lr-decay-samples "$P2_LR_DECAY_SAMPLES"
       --phase-transition-iterations "$P1_STEPS"
       --diag-interval 100
       --dist-ckpt-strictness assume_ok_unexpected
@@ -622,15 +739,23 @@ if [[ $DRY_RUN != 1 || ${CHECK_CKPT_LIFECYCLE:-0} == 1 ]]; then
       fi
       ;;
     p1:resume)
-      resolve_latest_tracker "$LOAD_PATH"
-      _loaded=$_RESOLVED_STEP
-      if (( _loaded <= 0 || _loaded > P1_STEPS )); then
-        echo "[launch_puro2b_5090] ERROR: Invalid P1 resume step $_loaded in $LOAD_PATH (expected 0 < step <= $P1_STEPS)" >&2
+      if [[ "${LOAD_PATH%/}" != "${SAVE_PATH%/}" ]] && has_any_tracker "$SAVE_PATH"; then
+        echo "[launch_puro2b_5090] ERROR: Destination $SAVE_PATH already populated while resuming from external LOAD_PATH=$LOAD_PATH; refusing potential rewind (resume directly from $SAVE_PATH)!" >&2
         exit 2
       fi
-      verify_ckpt_dir_integrity "$_RESOLVED_CKPT_DIR"
-      if (( _loaded == P1_STEPS )); then
-        echo "[launch_puro2b_5090] Stage p1 (RECIPE=$RECIPE) verified complete at step $P1_STEPS ($_RESOLVED_CKPT_DIR); exiting cleanly."
+      resolve_latest_tracker "$LOAD_PATH"
+      _loaded=$_RESOLVED_STEP
+      if (( _loaded <= 0 || _loaded > P1_EXIT_STEP )); then
+        echo "[launch_puro2b_5090] ERROR: Invalid P1 resume step $_loaded in $LOAD_PATH (expected 0 < step <= $P1_EXIT_STEP)" >&2
+        exit 2
+      fi
+      verify_ckpt_dir_integrity "$_RESOLVED_CKPT_DIR" \
+        --expect-iter "$_loaded" \
+        --expect-lr-decay-style power \
+        --expect-lr-decay-samples "$P1_MAX_SAMPLES" \
+        --expect-phase-transition-iter 0
+      if (( _loaded == P1_EXIT_STEP )); then
+        echo "[launch_puro2b_5090] Stage p1 (RECIPE=$RECIPE) verified complete at step $P1_EXIT_STEP ($_RESOLVED_CKPT_DIR); exiting cleanly."
         exit 0
       fi
       ;;
@@ -639,16 +764,29 @@ if [[ $DRY_RUN != 1 || ${CHECK_CKPT_LIFECYCLE:-0} == 1 ]]; then
         echo "[launch_puro2b_5090] ERROR: Destination $SAVE_PATH already populated; refusing duplicate P2 transition (use MODE=resume)!" >&2
         exit 2
       fi
-      verify_ckpt_dir_integrity "$LOAD_PATH/iter_$(printf '%07d' "$P1_STEPS")"
+      resolve_explicit_step_dir "$LOAD_PATH" "$P1_STEPS"
+      verify_ckpt_dir_integrity "$_RESOLVED_STEP_DIR" \
+        --expect-iter "$P1_STEPS" \
+        --expect-lr-decay-style power \
+        --expect-lr-decay-samples "$P1_MAX_SAMPLES" \
+        --expect-phase-transition-iter 0
       ;;
     p2:resume)
+      if [[ "${LOAD_PATH%/}" != "${SAVE_PATH%/}" ]] && has_any_tracker "$SAVE_PATH"; then
+        echo "[launch_puro2b_5090] ERROR: Destination $SAVE_PATH already populated while resuming from external LOAD_PATH=$LOAD_PATH; refusing potential rewind (resume directly from $SAVE_PATH)!" >&2
+        exit 2
+      fi
       resolve_latest_tracker "$LOAD_PATH"
       _loaded=$_RESOLVED_STEP
       if (( _loaded < P1_STEPS || _loaded > CMA_ENTRY_STEP )); then
         echo "[launch_puro2b_5090] ERROR: Invalid P2 resume step $_loaded in $LOAD_PATH (expected $P1_STEPS <= step <= $CMA_ENTRY_STEP)" >&2
         exit 2
       fi
-      verify_ckpt_dir_integrity "$_RESOLVED_CKPT_DIR"
+      verify_ckpt_dir_integrity "$_RESOLVED_CKPT_DIR" \
+        --expect-iter "$_loaded" \
+        --expect-lr-decay-style linear \
+        --expect-lr-decay-samples "$P2_LR_DECAY_SAMPLES" \
+        --expect-phase-transition-iter "$P1_STEPS"
       if (( _loaded == CMA_ENTRY_STEP )); then
         echo "[launch_puro2b_5090] Stage p2 (RECIPE=$RECIPE) verified complete at CMA entry step $CMA_ENTRY_STEP ($_RESOLVED_CKPT_DIR); exiting cleanly."
         exit 0
@@ -659,16 +797,29 @@ if [[ $DRY_RUN != 1 || ${CHECK_CKPT_LIFECYCLE:-0} == 1 ]]; then
         echo "[launch_puro2b_5090] ERROR: Destination $SAVE_PATH already populated; refusing duplicate CMA transition (use MODE=resume)!" >&2
         exit 2
       fi
-      verify_ckpt_dir_integrity "$LOAD_PATH/iter_$(printf '%07d' "$CMA_ENTRY_STEP")"
+      resolve_explicit_step_dir "$LOAD_PATH" "$CMA_ENTRY_STEP"
+      verify_ckpt_dir_integrity "$_RESOLVED_STEP_DIR" \
+        --expect-iter "$CMA_ENTRY_STEP" \
+        --expect-lr-decay-style linear \
+        --expect-lr-decay-samples "$P2_LR_DECAY_SAMPLES" \
+        --expect-phase-transition-iter "$P1_STEPS"
       ;;
     cma:resume)
+      if [[ "${LOAD_PATH%/}" != "${SAVE_PATH%/}" ]] && has_any_tracker "$SAVE_PATH"; then
+        echo "[launch_puro2b_5090] ERROR: Destination $SAVE_PATH already populated while resuming from external LOAD_PATH=$LOAD_PATH; refusing potential rewind (resume directly from $SAVE_PATH)!" >&2
+        exit 2
+      fi
       resolve_latest_tracker "$LOAD_PATH"
       _loaded=$_RESOLVED_STEP
       if (( _loaded < CMA_ENTRY_STEP || _loaded > TOTAL_STEPS )); then
         echo "[launch_puro2b_5090] ERROR: Invalid CMA resume step $_loaded in $LOAD_PATH (expected $CMA_ENTRY_STEP <= step <= $TOTAL_STEPS)" >&2
         exit 2
       fi
-      verify_ckpt_dir_integrity "$_RESOLVED_CKPT_DIR"
+      verify_ckpt_dir_integrity "$_RESOLVED_CKPT_DIR" \
+        --expect-iter "$_loaded" \
+        --expect-lr-decay-style constant \
+        --expect-lr-decay-samples "$P2_LR_DECAY_SAMPLES" \
+        --expect-phase-transition-iter "$P1_STEPS"
       if (( _loaded == TOTAL_STEPS )); then
         echo "[launch_puro2b_5090] Stage cma (RECIPE=$RECIPE) verified complete at final step $TOTAL_STEPS ($_RESOLVED_CKPT_DIR); exiting cleanly."
         exit 0
@@ -694,7 +845,7 @@ cmd=(
 )
 
 if [[ $DRY_RUN == 1 ]]; then
-  echo "RECIPE=$RECIPE RECIPE_TAG=$RECIPE_TAG STAGE=$STAGE MODE=$MODE PRECISION=$PRECISION ATTN=$ATTENTION_BACKEND NVTE_FLASH_ATTN_V4=${NVTE_FLASH_ATTN_V4:-unset} LOG_INTERVAL=$LOG_INTERVAL DP=$DP_SIZE PURO_REGMIX_ORDER_NPY=$PURO_REGMIX_ORDER_NPY PURO_REGMIX_REQUIRED_SAMPLES=$PURO_REGMIX_REQUIRED_SAMPLES PURO_BF16_COMM_ALLREDUCE=$PURO_BF16_COMM_ALLREDUCE PURO_BF16_COMM_MAX_INFLIGHT=$PURO_BF16_COMM_MAX_INFLIGHT PURO_CPU_THD_METADATA=$PURO_CPU_THD_METADATA PURO_TP1_FAST_BATCH=$PURO_TP1_FAST_BATCH"
+  echo "RECIPE=$RECIPE RECIPE_TAG=$RECIPE_TAG CMA_POLICY=$CMA_POLICY STAGE=$STAGE MODE=$MODE PRECISION=$PRECISION ATTN=$ATTENTION_BACKEND NVTE_FLASH_ATTN_V4=${NVTE_FLASH_ATTN_V4:-unset} BLOCK_RECOMPUTE_LAYERS=$BLOCK_RECOMPUTE_LAYERS LOG_INTERVAL=$LOG_INTERVAL DP=$DP_SIZE PURO_REGMIX_ORDER_NPY=$PURO_REGMIX_ORDER_NPY PURO_REGMIX_REQUIRED_SAMPLES=$PURO_REGMIX_REQUIRED_SAMPLES PURO_BF16_COMM_ALLREDUCE=$PURO_BF16_COMM_ALLREDUCE PURO_BF16_COMM_MAX_INFLIGHT=$PURO_BF16_COMM_MAX_INFLIGHT PURO_CPU_THD_METADATA=$PURO_CPU_THD_METADATA PURO_TP1_FAST_BATCH=$PURO_TP1_FAST_BATCH"
   printf '%q ' "${cmd[@]}"
   echo
   exit 0

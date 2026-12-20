@@ -27,6 +27,7 @@ OFFICIAL_P1_WARMUP_SAMPLES = 1_536_000  # 1,000 steps at GBS=1536
 OFFICIAL_P1_POWER_DECAY_SAMPLES = 1_536_000
 OFFICIAL_P1_POWER_EXP = 0.5
 OFFICIAL_P2_MIN_LR = 1e-5
+OFFICIAL_CMA_TARGET_LR = 4.077248127291725e-5  # Official Puro-2B Table 19 218k continuation LR
 OFFICIAL_CMA_TOKENS = 28.746e9  # 4,569 steps at GBS=1536 (steps 218000 -> 222569)
 OFFICIAL_SMA6_SPAN_TOKENS = 3.0e9
 
@@ -75,6 +76,8 @@ class RecipeSchedule:
     p1_terminal_lr: float
     p2_steps: int
     p2_samples: int
+    p2_lr_decay_samples: int
+    cma_policy: str
     total_steps: int
     total_samples: int
     p2_start_lr: float
@@ -99,7 +102,13 @@ def compute_schedule(
     cma_tokens_b: float = 28.75,
     sma6_count: int = 6,
     sma6_interval_steps: int = 100,
+    cma_policy: str = "official_lr",
+    cma_entry_align_steps: int = 1500,
 ) -> RecipeSchedule:
+    if cma_policy not in ("legacy", "official_lr"):
+        raise ValueError(f"Unsupported cma_policy={cma_policy!r} (expected 'legacy' or 'official_lr')")
+    if cma_entry_align_steps < 1:
+        raise ValueError(f"cma_entry_align_steps must be >= 1, got {cma_entry_align_steps}")
     p1_steps = p1_rows // gbs
     p1_samples = p1_steps * gbs
     p2_steps = p2_rows // gbs
@@ -111,22 +120,47 @@ def compute_schedule(
     p1_lr_1000 = power_lr(1000 * gbs)
     p1_term_lr = power_lr(p1_samples)
 
-    # Exact continuous P2 linear schedule from p1_term_lr down to OFFICIAL_P2_MIN_LR over p2_samples
-    p2_start_lr = p1_term_lr
-    p2_end_lr = linear_lr(p2_samples, max_lr=p2_start_lr, min_lr=OFFICIAL_P2_MIN_LR, decay_samples=p2_samples)
-
-    # CMA entry step: preserve ~28.75B final tokens under constant LR (capped to <=12% of P2)
+    # CMA entry step: preserve ~28.75B final tokens under constant LR (capped to <=12% of P2),
+    # aligned to persistent P2 checkpoint boundary (1500 steps in production; 500 for official 1.4T ref).
     cma_steps_target = int(round(cma_tokens_b * 1e9 / (gbs * SEQ_LEN)))
     cma_steps = min(cma_steps_target, max(1000, int(0.12 * p2_steps)))
-    # Align CMA entry step to nearest 500-step checkpoint boundary
-    cma_entry_global = int(round((total_steps - cma_steps) / 500.0)) * 500
+    cma_entry_global = int(round((total_steps - cma_steps) / float(cma_entry_align_steps))) * cma_entry_align_steps
     cma_entry_p2 = cma_entry_global - p1_steps
     cma_actual_steps = total_steps - cma_entry_global
+    if cma_entry_p2 <= 0 or cma_actual_steps <= 0:
+        raise ValueError(
+            f"Infeasible CMA entry alignment: cma_entry_global={cma_entry_global}, "
+            f"p1_steps={p1_steps}, total_steps={total_steps}"
+        )
+
+    # Exact continuous P2 linear schedule from p1_term_lr down to OFFICIAL_P2_MIN_LR:
+    # - legacy: decay over full p2_samples (hotter CMA LR on compressed P2 horizons)
+    # - official_lr: shorten ONLY --lr-decay-samples (~2.5%) so linear decay reaches exact official
+    #   4.077e-5 at cma_entry_global while keeping --train-samples, P2 order & CMA length identical!
+    p2_start_lr = p1_term_lr
+    if cma_policy == "official_lr":
+        entry_p2_samples = cma_entry_p2 * gbs
+        if p2_start_lr <= OFFICIAL_CMA_TARGET_LR:
+            raise ValueError(
+                f"Infeasible official_lr policy: p2_start_lr={p2_start_lr:.6e} <= target={OFFICIAL_CMA_TARGET_LR:.6e}"
+            )
+        d_exact = entry_p2_samples * (p2_start_lr - OFFICIAL_P2_MIN_LR) / (p2_start_lr - OFFICIAL_CMA_TARGET_LR)
+        d_aligned = int(round(d_exact / gbs)) * gbs
+        if d_aligned <= entry_p2_samples or d_aligned > p2_samples:
+            raise ValueError(
+                f"Infeasible official_lr horizon for {name}: required p2_lr_decay_samples={d_aligned} "
+                f"outside ({entry_p2_samples}, {p2_samples}]"
+            )
+        p2_lr_decay_samples = d_aligned
+    else:
+        p2_lr_decay_samples = p2_samples
+
+    p2_end_lr = linear_lr(p2_samples, max_lr=p2_start_lr, min_lr=OFFICIAL_P2_MIN_LR, decay_samples=p2_lr_decay_samples)
     cma_const_lr = linear_lr(
         cma_entry_p2 * gbs,
         max_lr=p2_start_lr,
         min_lr=OFFICIAL_P2_MIN_LR,
-        decay_samples=p2_samples,
+        decay_samples=p2_lr_decay_samples,
     )
 
     # SMA6: actual Megatron save cadence = last (sma6_count - 1) multiples of sma6_interval_steps + final step!
@@ -158,6 +192,8 @@ def compute_schedule(
         p1_terminal_lr=p1_term_lr,
         p2_steps=p2_steps,
         p2_samples=p2_samples,
+        p2_lr_decay_samples=p2_lr_decay_samples,
+        cma_policy=cma_policy,
         total_steps=total_steps,
         total_samples=total_samples,
         p2_start_lr=p2_start_lr,
@@ -177,7 +213,13 @@ def compute_schedule(
 
 def verify_official_parity() -> None:
     """Assert our scheduler reproduces official run_puro_2b.sh constants to <1e-10."""
-    off = compute_schedule("official_1.4T", p1_rows=107_271_866, p2_rows=234_596_053)
+    off = compute_schedule(
+        "official_1.4T",
+        p1_rows=107_271_866,
+        p2_rows=234_596_053,
+        cma_policy="legacy",
+        cma_entry_align_steps=500,
+    )
     assert off.p1_steps == 69_838, f"Expected 69838, got {off.p1_steps}"
     assert math.isclose(off.p1_terminal_lr, 0.00103847632916, rel_tol=1e-9, abs_tol=1e-12), (
         f"Official P1 terminal LR mismatch: {off.p1_terminal_lr:.14f}"
@@ -197,26 +239,34 @@ def verify_official_parity() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--json-out", type=str, default="")
+    ap.add_argument("--cma-policy", choices=("legacy", "official_lr"), default="official_lr")
     args = ap.parse_args()
 
     verify_official_parity()
-    print("[OK] Reproduced official Puro-2B P1 terminal LR (0.00103847632916) and CMA LR (4.077248127e-05) to <1e-9!\n")
+    print(f"[OK] Reproduced official Puro-2B P1 terminal LR (0.00103847632916) and CMA LR (4.077248127e-05) to <1e-9! (policy={args.cma_policy})\n")
 
     recipes = [
-        compute_schedule("Official_1.40T_BatchAlignedRef", 107_271_876, 234_596_053),
-        compute_schedule("RecipeA_Safe_439B+560B", 107_271_876, int(round(560.0e9 / SEQ_LEN))),
-        compute_schedule("RecipeBPlus_QualityInsurance_350B+660B", int(round(350.0e9 / SEQ_LEN)), int(round(660.0e9 / SEQ_LEN))),
-        compute_schedule("RecipeB_Stretch_350B+576.55B", int(round(350.0e9 / SEQ_LEN)), int(round(576.55e9 / SEQ_LEN))),
-        compute_schedule("RecipeC_Moonshot_310B+530B", int(round(310.0e9 / SEQ_LEN)), int(round(530.0e9 / SEQ_LEN))),
+        compute_schedule(
+            "Official_1.40T_BatchAlignedRef",
+            107_271_876,
+            234_596_053,
+            cma_policy="legacy",
+            cma_entry_align_steps=500,
+        ),
+        compute_schedule("RecipeA_Safe_439B+560B", 107_271_876, int(round(560.0e9 / SEQ_LEN)), cma_policy=args.cma_policy),
+        compute_schedule("RecipeBPlus_QualityInsurance_350B+660B", int(round(350.0e9 / SEQ_LEN)), int(round(660.0e9 / SEQ_LEN)), cma_policy=args.cma_policy),
+        compute_schedule("RecipeB_Stretch_350B+576.55B", int(round(350.0e9 / SEQ_LEN)), int(round(576.55e9 / SEQ_LEN)), cma_policy=args.cma_policy),
+        compute_schedule("RecipeCPlus_Moonshot50_310B+550B", int(round(310.0e9 / SEQ_LEN)), int(round(550.0e9 / SEQ_LEN)), cma_policy=args.cma_policy),
+        compute_schedule("RecipeC_Moonshot_310B+530B", int(round(310.0e9 / SEQ_LEN)), int(round(530.0e9 / SEQ_LEN)), cma_policy=args.cma_policy),
     ]
 
-    print("| Recipe | P1(B) | P2(B) | Total(B) | P1 Steps | P1 Term LR | P2 Steps | CMA Entry | CMA Const LR | GPU-h @17.5k | GPU-h @21k |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("| Recipe | P1(B) | P2(B) | Total(B) | P1 Steps | P1 Term LR | P2 Decay Samples | CMA Entry | CMA Const LR | GPU-h @21k |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for r in recipes:
         print(
             f"| {r.name} | {r.p1_tokens_b:.2f} | {r.p2_tokens_b:.2f} | {r.total_tokens_b:.2f} | "
-            f"{r.p1_steps:,} | {r.p1_terminal_lr:.8f} | {r.p2_steps:,} | {r.cma_entry_global_step:,} | "
-            f"{r.cma_constant_lr:.7e} | {r.gpu_h_at_17_5k:,.0f} (-{r.saving_pct_at_17_5k:.1f}%) | {r.gpu_h_at_21k:,.0f} (-{r.saving_pct_at_21k:.1f}%) |"
+            f"{r.p1_steps:,} | {r.p1_terminal_lr:.8f} | {r.p2_lr_decay_samples:,} | {r.cma_entry_global_step:,} | "
+            f"{r.cma_constant_lr:.7e} | {r.gpu_h_at_21k:,.0f} (-{r.saving_pct_at_21k:.1f}%) |"
         )
         print(f"  -> SMA6 saveable steps: {r.sma6_steps} | P2 linear end LR: {r.p2_linear_end_lr:.2e}")
 

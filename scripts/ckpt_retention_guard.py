@@ -167,6 +167,147 @@ def is_verified_ckpt(ckpt_dir: Path) -> bool:
     return True
 
 
+def _load_common_pt_dict(common_pt: Path) -> dict:
+    """Deserialize Megatron `common.pt`, tolerating absent `megatron.*` modules offline."""
+    import pickle
+    import types
+    import torch
+
+    try:
+        obj = torch.load(common_pt, map_location="cpu", weights_only=False)
+    except ModuleNotFoundError as first_exc:
+        if "megatron" not in str(first_exc):
+            raise
+
+        class _MegatronStub:
+            def __init__(self, *args, **kwargs):
+                self._stub_args = args
+                self._stub_kwargs = kwargs
+
+            def __setstate__(self, state):
+                if isinstance(state, dict):
+                    self.__dict__.update(state)
+
+        class _SafeMegatronUnpickler(pickle.Unpickler):
+            def find_class(self, module, name):
+                if module == "megatron" or module.startswith("megatron."):
+                    return type(name, (_MegatronStub,), {"__module__": module})
+                return super().find_class(module, name)
+
+        stub_pickle = types.ModuleType("_puro_stub_pickle")
+        stub_pickle.__dict__.update(pickle.__dict__)
+        stub_pickle.Unpickler = _SafeMegatronUnpickler
+        obj = torch.load(common_pt, map_location="cpu", weights_only=False, pickle_module=stub_pickle)
+
+    if not isinstance(obj, dict):
+        raise ValueError(f"Expected dict in {common_pt}, got {type(obj).__name__}")
+    return obj
+
+
+def verify_ckpt_metadata(
+    ckpt_dir: Path,
+    expect_iter: int | None = None,
+    expect_lr_decay_style: str | None = None,
+    expect_lr_decay_samples: int | None = None,
+    expect_phase_transition_iter: int | None = None,
+) -> dict:
+    """Verify DCP structure plus optional Megatron `common.pt` scheduler/phase metadata."""
+    if not is_verified_ckpt(ckpt_dir):
+        raise RuntimeError(f"Checkpoint failed full DCP/CRC verification: {ckpt_dir}")
+    if (
+        expect_iter is None
+        and expect_lr_decay_style is None
+        and expect_lr_decay_samples is None
+        and expect_phase_transition_iter is None
+    ):
+        return {}
+
+    payload = _load_common_pt_dict(ckpt_dir / "common.pt")
+    ck_iter = payload.get("iteration")
+    ck_args = payload.get("args")
+    opt_sched = payload.get("opt_param_scheduler")
+    if opt_sched is not None and not isinstance(opt_sched, dict):
+        raise ValueError(f"Unexpected opt_param_scheduler type in {ckpt_dir}: {type(opt_sched).__name__}")
+
+    def _require_strict_int(label: str, val: object) -> int:
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"Checkpoint {label} in {ckpt_dir} must be an integer, got {val!r} ({type(val).__name__})")
+        return val
+
+    if expect_iter is not None:
+        got_iter = _require_strict_int("iteration", ck_iter)
+        if got_iter != expect_iter:
+            raise ValueError(
+                f"Checkpoint iteration mismatch in {ckpt_dir}: expected {expect_iter}, got {got_iter}"
+            )
+
+    if expect_lr_decay_style is not None:
+        if opt_sched is None:
+            raise ValueError(f"Checkpoint missing required opt_param_scheduler dict in {ckpt_dir}")
+        sched_style = opt_sched.get("lr_decay_style")
+        if not isinstance(sched_style, str) or sched_style != expect_lr_decay_style:
+            raise ValueError(
+                f"Checkpoint opt_param_scheduler.lr_decay_style mismatch in {ckpt_dir}: "
+                f"expected {expect_lr_decay_style!r}, got {sched_style!r}"
+            )
+        if ck_args is None:
+            raise ValueError(f"Checkpoint missing required args namespace in {ckpt_dir}")
+        arg_style = getattr(ck_args, "lr_decay_style", None)
+        if not isinstance(arg_style, str) or arg_style != expect_lr_decay_style:
+            raise ValueError(
+                f"Checkpoint args.lr_decay_style mismatch in {ckpt_dir}: "
+                f"expected {expect_lr_decay_style!r}, got {arg_style!r}"
+            )
+
+    if expect_lr_decay_samples is not None:
+        if opt_sched is None:
+            raise ValueError(f"Checkpoint missing required opt_param_scheduler dict in {ckpt_dir}")
+        sched_decay = _require_strict_int("opt_param_scheduler.lr_decay_steps", opt_sched.get("lr_decay_steps"))
+        if sched_decay != expect_lr_decay_samples:
+            raise ValueError(
+                f"Checkpoint opt_param_scheduler.lr_decay_steps mismatch in {ckpt_dir}: "
+                f"expected {expect_lr_decay_samples}, got {sched_decay}"
+            )
+        if ck_args is None:
+            raise ValueError(f"Checkpoint missing required args namespace in {ckpt_dir}")
+        arg_decay = _require_strict_int("args.lr_decay_samples", getattr(ck_args, "lr_decay_samples", None))
+        if arg_decay != expect_lr_decay_samples:
+            raise ValueError(
+                f"Checkpoint args.lr_decay_samples mismatch in {ckpt_dir}: "
+                f"expected {expect_lr_decay_samples}, got {arg_decay}"
+            )
+
+    if expect_phase_transition_iter is not None:
+        if ck_args is None:
+            raise ValueError(f"Checkpoint missing args metadata for phase_transition_iterations in {ckpt_dir}")
+        pti = getattr(ck_args, "phase_transition_iterations", None)
+        if expect_phase_transition_iter == 0:
+            if pti not in (None, [], ()):
+                raise ValueError(
+                    f"Checkpoint phase_transition_iterations mismatch in {ckpt_dir}: expected None/empty, got {pti!r}"
+                )
+        else:
+            if isinstance(pti, (list, tuple)):
+                got_pti = [_require_strict_int("args.phase_transition_iterations[]", x) for x in pti]
+            elif isinstance(pti, int) and not isinstance(pti, bool):
+                got_pti = [pti]
+            else:
+                got_pti = []
+            if got_pti != [expect_phase_transition_iter]:
+                raise ValueError(
+                    f"Checkpoint phase_transition_iterations mismatch in {ckpt_dir}: "
+                    f"expected [{expect_phase_transition_iter}], got {pti!r}"
+                )
+
+    opt_sched_safe = opt_sched or {}
+    return {
+        "iteration": ck_iter,
+        "lr_decay_style": opt_sched_safe.get("lr_decay_style", getattr(ck_args, "lr_decay_style", None)),
+        "lr_decay_samples": opt_sched_safe.get("lr_decay_steps", getattr(ck_args, "lr_decay_samples", None)),
+        "phase_transition_iterations": getattr(ck_args, "phase_transition_iterations", None) if ck_args is not None else None,
+    }
+
+
 def dir_size_bytes(path: Path) -> int:
     total = 0
     for root, _, files in os.walk(path):
@@ -318,6 +459,15 @@ def prune_checkpoints(
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--verify-ckpt", type=Path, default=None, help="Verify one iter_* checkpoint dir and exit 0/2")
+    ap.add_argument("--expect-iter", type=int, default=None, help="Expected integer iteration in common.pt")
+    ap.add_argument("--expect-lr-decay-style", type=str, default=None, help="Expected lr_decay_style in common.pt")
+    ap.add_argument("--expect-lr-decay-samples", type=int, default=None, help="Expected lr_decay_samples in common.pt")
+    ap.add_argument(
+        "--expect-phase-transition-iter",
+        type=int,
+        default=None,
+        help="Expected phase_transition_iterations entry (0 requires None/empty)",
+    )
     ap.add_argument("--ckpt-dir", type=Path, default=None)
     ap.add_argument("--keep-full", type=int, default=2)
     ap.add_argument(
@@ -335,9 +485,16 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.verify_ckpt is not None:
-        ok = is_verified_ckpt(args.verify_ckpt)
-        if not ok:
-            print(f"[ckpt_retention_guard] FAIL: {args.verify_ckpt} failed full DCP/CRC verification", file=sys.stderr)
+        try:
+            verify_ckpt_metadata(
+                args.verify_ckpt,
+                expect_iter=args.expect_iter,
+                expect_lr_decay_style=args.expect_lr_decay_style,
+                expect_lr_decay_samples=args.expect_lr_decay_samples,
+                expect_phase_transition_iter=args.expect_phase_transition_iter,
+            )
+        except Exception as exc:
+            print(f"[ckpt_retention_guard] FAIL: {exc}", file=sys.stderr)
             sys.exit(2)
         sys.exit(0)
     if args.ckpt_dir is None:

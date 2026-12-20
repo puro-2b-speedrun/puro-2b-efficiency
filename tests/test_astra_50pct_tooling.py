@@ -60,25 +60,53 @@ def test_lr_official_parity_exact():
     )
     assert abs(p2_cma_lr - 4.077248127291725e-5) < 1e-9
 
-    ref = lrs.compute_schedule("Official_1.40T_BatchAlignedRef", 107_271_876, 234_596_053)
+    ref = lrs.compute_schedule(
+        "Official_1.40T_BatchAlignedRef",
+        107_271_876,
+        234_596_053,
+        cma_policy="legacy",
+        cma_entry_align_steps=500,
+    )
     assert ref.cma_entry_global_step == 218_000
     assert abs(ref.cma_constant_lr - 4.076722045907584e-5) < 1e-9
 
 
 def test_lr_recipes_monotonic_and_saveable_sma6():
     rpb = 1e9 / lrs.SEQ_LEN
-    a = lrs.compute_schedule("A", 107_271_876, int(round(560.0 * rpb)))
-    b = lrs.compute_schedule("B", int(round(350.0 * rpb)), int(round(576.55 * rpb)))
-    c = lrs.compute_schedule("C", int(round(310.0 * rpb)), int(round(530.0 * rpb)))
+    specs = [
+        ("A", 107_271_876, int(round(560.0 * rpb))),
+        ("B+", int(round(350.0 * rpb)), int(round(660.0 * rpb))),
+        ("B", int(round(350.0 * rpb)), int(round(576.55 * rpb))),
+        ("C+", int(round(310.0 * rpb)), int(round(550.0 * rpb))),
+        ("C", int(round(310.0 * rpb)), int(round(530.0 * rpb))),
+    ]
+    leg = {k: lrs.compute_schedule(k, p1, p2, cma_policy="legacy") for k, p1, p2 in specs}
+    cool = {k: lrs.compute_schedule(k, p1, p2, cma_policy="official_lr") for k, p1, p2 in specs}
 
-    assert c.p1_terminal_lr > b.p1_terminal_lr > a.p1_terminal_lr
-    assert a.sma6_steps == [158400, 158500, 158600, 158700, 158800, 158847]
-    assert b.sma6_steps == [146800, 146900, 147000, 147100, 147200, 147271]
-    assert c.sma6_steps == [133100, 133200, 133300, 133400, 133500, 133514]
-    for r in (a, b, c):
-        assert r.p1_terminal_lr > r.cma_constant_lr > r.p2_linear_end_lr == pytest.approx(1e-5)
-        assert r.cma_entry_global_step % 1500 == 0
-        assert r.saving_pct_at_21k > 30.0
+    assert leg["C"].p1_terminal_lr > leg["B"].p1_terminal_lr > leg["A"].p1_terminal_lr
+    assert leg["C+"].p1_terminal_lr == leg["C"].p1_terminal_lr
+    assert leg["A"].sma6_steps == [158400, 158500, 158600, 158700, 158800, 158847]
+    assert leg["B"].sma6_steps == [146800, 146900, 147000, 147100, 147200, 147271]
+    assert leg["C+"].sma6_steps == [136200, 136300, 136400, 136500, 136600, 136693]
+    assert leg["C"].sma6_steps == [133100, 133200, 133300, 133400, 133500, 133514]
+    for k in leg:
+        rl, rc = leg[k], cool[k]
+        assert rl.p1_terminal_lr > rl.cma_constant_lr > rl.p2_linear_end_lr == pytest.approx(1e-5)
+        assert rl.cma_entry_global_step % 1500 == 0
+        assert rl.saving_pct_at_21k > 30.0
+        # Cooler official_lr policy preserves token/step coordinates & hits exact official 4.077e-5 CMA LR!
+        assert rc.p2_samples == rl.p2_samples and rc.total_samples == rl.total_samples
+        assert rc.cma_entry_global_step == rl.cma_entry_global_step and rc.sma6_steps == rl.sma6_steps
+        assert rc.p2_lr_decay_samples < rl.p2_samples
+        assert abs(rc.cma_constant_lr - lrs.OFFICIAL_CMA_TARGET_LR) < 1e-8
+        assert rc.p2_linear_end_lr == pytest.approx(1e-5)
+    with pytest.raises(ValueError, match="Unsupported cma_policy"):
+        lrs.compute_schedule("B", int(round(350.0 * rpb)), int(round(576.55 * rpb)), cma_policy="bogus")
+    # P2-05: Custom horizons MUST stay aligned to 1500-step persistent P2 cadence & reject infeasible official_lr!
+    custom_b = lrs.compute_schedule("B_custom", int(round(350.0 * rpb)), int(round(576.55 * rpb)), cma_tokens_b=26.0)
+    assert custom_b.cma_policy == "official_lr" and custom_b.cma_entry_global_step % 1500 == 0
+    with pytest.raises(ValueError, match="Infeasible official_lr"):
+        lrs.compute_schedule("B_tiny_cma", int(round(350.0 * rpb)), int(round(576.55 * rpb)), cma_tokens_b=5.0, cma_policy="official_lr")
 
 
 def _make_fake_ckpt(
@@ -86,11 +114,25 @@ def _make_fake_ckpt(
     step: int,
     shards: dict[str, tuple[int, int]] | None = None,
     valid_common_pt: bool = True,
+    lr_decay_style: str | None = None,
+    lr_decay_samples: int | None = None,
+    phase_transition_iterations: list[int] | None = None,
 ) -> Path:
     d = base / f"iter_{step:07d}"
     d.mkdir(parents=True, exist_ok=True)
     if valid_common_pt:
-        torch.save({"iteration": step}, d / "common.pt")
+        payload: dict = {"iteration": step}
+        if lr_decay_style is not None or lr_decay_samples is not None or phase_transition_iterations is not None:
+            payload["args"] = SimpleNamespace(
+                lr_decay_style=lr_decay_style,
+                lr_decay_samples=lr_decay_samples,
+                phase_transition_iterations=phase_transition_iterations,
+            )
+            payload["opt_param_scheduler"] = {
+                "lr_decay_style": lr_decay_style,
+                "lr_decay_steps": lr_decay_samples,
+            }
+        torch.save(payload, d / "common.pt")
     else:
         (d / "common.pt").write_bytes(b"not-a-valid-zip-archive")
     if shards is None:
@@ -365,14 +407,17 @@ def test_launcher_g1_lifecycle_allowlist_and_completed_stage_guards(tmp_path: Pa
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "GLOBAL_BATCH": "192"}).returncode != 0
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "NNODES": "9"}).returncode != 0
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "NNODES": "8", "MASTER_ADDR": "127.0.0.1"}).returncode != 0
+    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "NNODES": "8", "MASTER_ADDR": "127.0.1.1"}).returncode != 0
+    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "NNODES": "8", "MASTER_ADDR": "::1"}).returncode != 0
+    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "NNODES": "8", "MASTER_ADDR": "[::1]"}).returncode != 0
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "PP_LAYOUT": "Et*15|t*12L"}).returncode != 0
     # Whitelisted diagnostic flags (both space & = forms) MUST pass!
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh"}, ["--seed=42", "--log-memory-to-tensorboard"]).returncode == 0
 
-    # 4. G1 NEW P0 completed-stage & integrity-verified lifecycle guards (CHECK_CKPT_LIFECYCLE=1)
+    # 4. G1 NEW P0 completed-stage & integrity/metadata-verified lifecycle guards (CHECK_CKPT_LIFECYCLE=1)
     lc_run = tmp_path / "lc_run"
     p1_ckpt = lc_run / "ckpt_p1"
-    _make_fake_ckpt(p1_ckpt, 49273)
+    _make_fake_ckpt(p1_ckpt, 49273, lr_decay_style="power", lr_decay_samples=107271168, phase_transition_iterations=None)
     (p1_ckpt / "latest_checkpointed_iteration.txt").write_text("49273\n", encoding="utf-8")
 
     # 4a. Completed Recipe C P1 resume at VERIFIED 49273 MUST exit 0 cleanly WITHOUT launching!
@@ -380,9 +425,41 @@ def test_launcher_g1_lifecycle_allowlist_and_completed_stage_guards(tmp_path: Pa
     assert c_done.returncode == 0, c_done.stderr
     assert "verified complete at step 49273" in c_done.stdout and "pretrain_gpt.py" not in c_done.stdout
 
-    # 4b. Extending C(49273) -> B(55631) via MODE=resume MUST succeed and emit torchrun command!
+    # 4a-tie (P2-08): Equal step in persistent & non_persistent MUST verify non_persistent (matching Megatron)!
+    _make_fake_ckpt(p1_ckpt / "non_persistent", 49273, valid_common_pt=False)
+    (p1_ckpt / "non_persistent" / "latest_checkpointed_iteration.txt").write_text("49273\n", encoding="utf-8")
+    assert run_launcher({"RUN_DIR": lc_run.as_posix(), "RECIPE": "C", "STAGE": "p1", "MODE": "resume", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable}).returncode != 0
+    shutil.rmtree(p1_ckpt / "non_persistent")
+
+    # 4b. Extending C(49273) -> B(55631) via MODE=resume (including external P1 backup LOAD_PATH) MUST succeed!
     c_to_b = run_launcher({"RUN_DIR": lc_run.as_posix(), "RECIPE": "B", "STAGE": "p1", "MODE": "resume", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable})
     assert c_to_b.returncode == 0 and "pretrain_gpt.py" in c_to_b.stdout and "--exit-interval 55631" in c_to_b.stdout
+    assert run_launcher({"RUN_DIR": (tmp_path / "ext_p1_target").as_posix(), "LOAD_PATH": p1_ckpt.as_posix(), "RECIPE": "B", "STAGE": "p1", "MODE": "resume", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable}).returncode == 0
+    # 4b-rewind (P1-A): Resuming from external backup LOAD_PATH into an ALREADY-POPULATED SAVE_PATH MUST fail closed!
+    pop_dest = tmp_path / "pop_dest"
+    (pop_dest / "ckpt_p1").mkdir(parents=True)
+    (pop_dest / "ckpt_p1" / "latest_checkpointed_iteration.txt").write_text("50000\n", encoding="utf-8")
+    assert run_launcher({
+        "RUN_DIR": pop_dest.as_posix(), "LOAD_PATH": p1_ckpt.as_posix(),
+        "RECIPE": "B", "STAGE": "p1", "MODE": "resume", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable,
+    }).returncode != 0
+
+    # 4b-stop (P1_STOP_STEP): Bounded Phase-1 stop changes ONLY --exit-interval, rejects non-P1 / >P1_STEPS / already-past!
+    stop_ok = run_launcher({
+        "RUN_DIR": lc_run.as_posix(), "RECIPE": "B", "STAGE": "p1", "MODE": "resume",
+        "P1_STOP_STEP": "50000", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable,
+    })
+    assert stop_ok.returncode == 0, stop_ok.stderr
+    assert "--exit-interval 50000" in stop_ok.stdout and "--train-samples 107271168" in stop_ok.stdout and "--lr-decay-samples 107271168" in stop_ok.stdout
+    stop_done = run_launcher({
+        "RUN_DIR": lc_run.as_posix(), "RECIPE": "B", "STAGE": "p1", "MODE": "resume",
+        "P1_STOP_STEP": "49273", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable,
+    })
+    assert stop_done.returncode == 0 and "verified complete at step 49273" in stop_done.stdout and "pretrain_gpt.py" not in stop_done.stdout
+    assert run_launcher({"RUN_DIR": lc_run.as_posix(), "RECIPE": "B", "STAGE": "p1", "MODE": "resume", "P1_STOP_STEP": "49000", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable}).returncode != 0
+    assert run_launcher({"RECIPE": "C", "STAGE": "p1", "MODE": "fresh", "P1_STOP_STEP": "49274"}).returncode != 0
+    assert run_launcher({"RECIPE": "C", "STAGE": "p1", "MODE": "fresh", "P1_STOP_STEP": "01150"}).returncode != 0
+    assert run_launcher({"RECIPE": "C", "STAGE": "p2", "MODE": "transition", "P1_STOP_STEP": "1150"}).returncode != 0
 
     # 4c. Fresh P1 rejected when ONLY non_persistent tracker exists OR when external LOAD_PATH is set!
     np_run = tmp_path / "np_run"
@@ -391,25 +468,73 @@ def test_launcher_g1_lifecycle_allowlist_and_completed_stage_guards(tmp_path: Pa
     assert run_launcher({"RUN_DIR": np_run.as_posix(), "RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "CHECK_CKPT_LIFECYCLE": "1"}).returncode != 0
     assert run_launcher({"RUN_DIR": (tmp_path / "fresh_ext").as_posix(), "LOAD_PATH": p1_ckpt.as_posix(), "RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "CHECK_CKPT_LIFECYCLE": "1"}).returncode != 0
 
-    # 4d. Duplicate P2 transition into already-populated ckpt_p2_C MUST be rejected!
-    (lc_run / "ckpt_p2_C").mkdir(parents=True)
-    (lc_run / "ckpt_p2_C" / "latest_checkpointed_iteration.txt").write_text("60000\n", encoding="utf-8")
+    # 4d. Duplicate P2 transition into already-populated ckpt_p2_C_cool MUST be rejected!
+    (lc_run / "ckpt_p2_C_cool").mkdir(parents=True)
+    (lc_run / "ckpt_p2_C_cool" / "latest_checkpointed_iteration.txt").write_text("60000\n", encoding="utf-8")
     assert run_launcher({"RUN_DIR": lc_run.as_posix(), "RECIPE": "C", "STAGE": "p2", "MODE": "transition", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable}).returncode != 0
 
     # 4e. Tracker saying 129000 WITHOUT real verified iter_0129000 MUST FAIL CLOSED (never falsely declare complete!)
-    (lc_run / "ckpt_p2_C" / "latest_checkpointed_iteration.txt").write_text("129000\n", encoding="utf-8")
+    (lc_run / "ckpt_p2_C_cool" / "latest_checkpointed_iteration.txt").write_text("129000\n", encoding="utf-8")
     assert run_launcher({"RUN_DIR": lc_run.as_posix(), "RECIPE": "C", "STAGE": "p2", "MODE": "resume", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable}).returncode != 0
 
-    # 4f. Once real verified iter_0129000 exists, P2 resume exits 0 cleanly without relaunch!
-    _make_fake_ckpt(lc_run / "ckpt_p2_C", 129000)
+    # 4f. Once real verified iter_0129000 with matching cool P2 metadata exists, P2 resume exits 0 cleanly without relaunch!
+    _make_fake_ckpt(lc_run / "ckpt_p2_C_cool", 129000, lr_decay_style="linear", lr_decay_samples=125885952, phase_transition_iterations=[49273])
     p2_done = run_launcher({"RUN_DIR": lc_run.as_posix(), "RECIPE": "C", "STAGE": "p2", "MODE": "resume", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable})
     assert p2_done.returncode == 0, p2_done.stderr
     assert "verified complete at CMA entry step 129000" in p2_done.stdout and "pretrain_gpt.py" not in p2_done.stdout
 
+    # 4f-policy (P1-04): Cross-policy LOAD_PATH override MUST fail closed by default AND even with ALLOW_CUSTOM_CKPT_PATHS=1 on metadata mismatch!
+    _make_fake_ckpt(lc_run / "ckpt_p2_C", 129000, lr_decay_style="linear", lr_decay_samples=129394176, phase_transition_iterations=[49273])
+    assert run_launcher({
+        "RUN_DIR": lc_run.as_posix(), "RECIPE": "C", "STAGE": "cma", "MODE": "transition",
+        "CMA_POLICY": "official_lr", "LOAD_PATH": (lc_run / "ckpt_p2_C").as_posix(),
+    }).returncode != 0
+    assert run_launcher({
+        "RUN_DIR": lc_run.as_posix(), "RECIPE": "C", "STAGE": "cma", "MODE": "transition",
+        "CMA_POLICY": "official_lr", "ALLOW_CUSTOM_CKPT_PATHS": "1",
+        "LOAD_PATH": (lc_run / "ckpt_p2_C").as_posix(),
+        "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable,
+    }).returncode != 0
+    # Valid official_lr CMA transition from matching ckpt_p2_C_cool MUST pass metadata verification!
+    cma_ok = run_launcher({
+        "RUN_DIR": lc_run.as_posix(), "RECIPE": "C", "STAGE": "cma", "MODE": "transition",
+        "CMA_POLICY": "official_lr", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable,
+    })
+    assert cma_ok.returncode == 0, cma_ok.stderr
+
+    # 4f-nonpers (P1-B): Explicit transition MUST verify non_persistent when its tracker equals --ckpt-step (matching Megatron)!
+    _make_fake_ckpt(lc_run / "ckpt_p2_C_cool" / "non_persistent", 129000, valid_common_pt=False)
+    (lc_run / "ckpt_p2_C_cool" / "non_persistent" / "latest_checkpointed_iteration.txt").write_text("129000\n", encoding="utf-8")
+    assert run_launcher({
+        "RUN_DIR": lc_run.as_posix(), "RECIPE": "C", "STAGE": "cma", "MODE": "transition",
+        "CMA_POLICY": "official_lr", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable,
+    }).returncode != 0
+    (lc_run / "ckpt_p2_C_cool" / "non_persistent" / "latest_checkpointed_iteration.txt").write_text("bad_step\n", encoding="utf-8")
+    assert run_launcher({
+        "RUN_DIR": lc_run.as_posix(), "RECIPE": "C", "STAGE": "cma", "MODE": "transition",
+        "CMA_POLICY": "official_lr", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable,
+    }).returncode != 0
+    shutil.rmtree(lc_run / "ckpt_p2_C_cool" / "non_persistent")
+
+    # 4f-meta (P2): Metadata verifier MUST reject missing opt_param_scheduler & fractional lr_decay_samples!
+    bad_meta_root = tmp_path / "bad_meta"
+    d_nosched = _make_fake_ckpt(bad_meta_root, 1000)
+    torch.save({"iteration": 1000, "args": SimpleNamespace(lr_decay_style="power", lr_decay_samples=107271168, phase_transition_iterations=None)}, d_nosched / "common.pt")
+    with pytest.raises(ValueError, match="opt_param_scheduler"):
+        crg.verify_ckpt_metadata(d_nosched, expect_iter=1000, expect_lr_decay_style="power", expect_lr_decay_samples=107271168)
+    d_float = _make_fake_ckpt(bad_meta_root, 1001)
+    torch.save({
+        "iteration": 1001,
+        "args": SimpleNamespace(lr_decay_style="power", lr_decay_samples=107271168.75, phase_transition_iterations=None),
+        "opt_param_scheduler": {"lr_decay_style": "power", "lr_decay_steps": 107271168},
+    }, d_float / "common.pt")
+    with pytest.raises(ValueError, match="must be an integer"):
+        crg.verify_ckpt_metadata(d_float, expect_iter=1001, expect_lr_decay_style="power", expect_lr_decay_samples=107271168)
+
     # 4g. Malformed tracker content (including split-newline "129\n000") MUST fail closed!
-    (lc_run / "ckpt_p2_C" / "latest_checkpointed_iteration.txt").write_text("not_a_step\n", encoding="utf-8")
+    (lc_run / "ckpt_p2_C_cool" / "latest_checkpointed_iteration.txt").write_text("not_a_step\n", encoding="utf-8")
     assert run_launcher({"RUN_DIR": lc_run.as_posix(), "RECIPE": "C", "STAGE": "p2", "MODE": "resume", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable}).returncode != 0
-    (lc_run / "ckpt_p2_C" / "latest_checkpointed_iteration.txt").write_text("129\n000\n", encoding="utf-8")
+    (lc_run / "ckpt_p2_C_cool" / "latest_checkpointed_iteration.txt").write_text("129\n000\n", encoding="utf-8")
     assert run_launcher({"RUN_DIR": lc_run.as_posix(), "RECIPE": "C", "STAGE": "p2", "MODE": "resume", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable}).returncode != 0
 
     # 4h. FlashAttention-2 default (--attention-backend flash + strict NVTE_FLASH_ATTN_V4=0) & BF16 max_inflight guards!
@@ -428,46 +553,105 @@ def test_launcher_g1_lifecycle_allowlist_and_completed_stage_guards(tmp_path: Pa
     # Trailing pipe / newline in PP_LAYOUT must also be rejected!
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "PP_SIZE": "2", "PP_LAYOUT": "Et*16|t*12L|"}).returncode != 0
 
-    # 4i. Recipe B+ (B+ and B_PLUS aliases), LOG_INTERVAL, PURO_CPU_THD_METADATA, PURO_TP1_FAST_BATCH!
+    # 4i. Recipe B+ (B+ and B_PLUS aliases), aligned official_lr default vs explicit legacy, LOG_INTERVAL, CPU_THD, TP1_FAST!
     for alias in ("B+", "B_PLUS"):
         bp_p2 = run_launcher({
             "RECIPE": alias, "STAGE": "p2", "MODE": "transition",
             "LOG_INTERVAL": "10", "PURO_CPU_THD_METADATA": "1", "PURO_TP1_FAST_BATCH": "1",
         })
         assert bp_p2.returncode == 0, bp_p2.stderr
-        assert "RECIPE_TAG=Bplus" in bp_p2.stdout
-        assert "ckpt_p2_Bplus" in bp_p2.stdout and "ckpt_p2_B+" not in bp_p2.stdout
+        assert "RECIPE_TAG=Bplus" in bp_p2.stdout and "CMA_POLICY=official_lr" in bp_p2.stdout
+        assert "ckpt_p2_Bplus_cool" in bp_p2.stdout and "ckpt_p2_B+" not in bp_p2.stdout
         assert "--exit-interval 156000" in bp_p2.stdout
-        assert "--lr-decay-samples 161132544" in bp_p2.stdout
+        assert "--lr-decay-samples 158631936" in bp_p2.stdout
         assert "--log-interval 10" in bp_p2.stdout and "--tensorboard-log-interval 10" in bp_p2.stdout
         assert "PURO_CPU_THD_METADATA=1" in bp_p2.stdout and "PURO_TP1_FAST_BATCH=1" in bp_p2.stdout
         bp_cma = run_launcher({"RECIPE": alias, "STAGE": "cma", "MODE": "transition"})
         assert bp_cma.returncode == 0, bp_cma.stderr
-        assert "--ckpt-step 156000" in bp_cma.stdout and "5.726460626849476e-05" in bp_cma.stdout
+        assert "--ckpt-step 156000" in bp_cma.stdout and "4.077488396591488e-05" in bp_cma.stdout
+        bp_cma_leg = run_launcher({"RECIPE": alias, "STAGE": "cma", "MODE": "transition", "CMA_POLICY": "legacy"})
+        assert bp_cma_leg.returncode == 0, bp_cma_leg.stderr
+        assert "ckpt_p2_Bplus " in bp_cma_leg.stdout and "5.726460626849476e-05" in bp_cma_leg.stdout
+
+    # P1-01: Default lr_schedule_dryrun.py CLI MUST match default launch_puro2b_5090.sh (both official_lr)!
+    cli_def = subprocess.run([sys.executable, (REPO_ROOT / "scripts" / "lr_schedule_dryrun.py").as_posix()], capture_output=True, text=True, check=True)
+    b_p2_def = run_launcher({"RECIPE": "B", "STAGE": "p2", "MODE": "transition"})
+    b_cma_def = run_launcher({"RECIPE": "B", "STAGE": "cma", "MODE": "transition"})
+    assert "policy=official_lr" in cli_def.stdout and "137,295,360" in cli_def.stdout
+    assert "CMA_POLICY=official_lr" in b_p2_def.stdout and "--lr-decay-samples 137295360" in b_p2_def.stdout
+    assert "4.077491014045268e-05" in b_cma_def.stdout
+    # P1-02: Preserve exact previously committed legacy CMA float literals for A/B/C resume equality!
+    for rkey, exact_lr in [("A", "6.022847805122e-05"), ("B", "6.692134286874e-05"), ("C", "7.060786339664e-05")]:
+        cma_leg = run_launcher({"RECIPE": rkey, "STAGE": "cma", "MODE": "transition", "CMA_POLICY": "legacy"})
+        assert cma_leg.returncode == 0 and f"--lr {exact_lr}" in cma_leg.stdout and f"--min-lr {exact_lr}" in cma_leg.stdout
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "LOG_INTERVAL": "0"}).returncode != 0
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh"}, extra_args=["--log-interval=0"]).returncode != 0
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "PURO_CPU_THD_METADATA": "2"}).returncode != 0
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "PURO_TP1_FAST_BATCH": "yes"}).returncode != 0
 
-    # 5. Exact schedule parity + repo hygiene
+    # 4j. Recipe C+ (C+ and C_PLUS aliases), CMA_POLICY=official_lr vs legacy, & BLOCK_RECOMPUTE_LAYERS guards!
+    for alias in ("C+", "C_PLUS"):
+        cp_leg = run_launcher({"RECIPE": alias, "STAGE": "p2", "MODE": "transition", "CMA_POLICY": "legacy"})
+        assert cp_leg.returncode == 0, cp_leg.stderr
+        assert "RECIPE_TAG=Cplus" in cp_leg.stdout and "CMA_POLICY=legacy" in cp_leg.stdout
+        assert "ckpt_p2_Cplus " in cp_leg.stdout and "ckpt_p2_Cplus_cool" not in cp_leg.stdout
+        assert "--phase-transition-iterations 49273" in cp_leg.stdout
+        assert "--exit-interval 132000" in cp_leg.stdout
+        assert "--train-samples 209960448" in cp_leg.stdout
+        assert "--lr-decay-samples 134277120" in cp_leg.stdout
+        assert "PURO_REGMIX_REQUIRED_SAMPLES=134277120" in cp_leg.stdout
+
+        cp_cool = run_launcher({"RECIPE": alias, "STAGE": "p2", "MODE": "transition", "CMA_POLICY": "official_lr"})
+        assert cp_cool.returncode == 0, cp_cool.stderr
+        assert "CMA_POLICY=official_lr" in cp_cool.stdout
+        assert "--load " + (run_dir / "ckpt_p1").as_posix() in cp_cool.stdout
+        assert "--save " + (run_dir / "ckpt_p2_Cplus_cool").as_posix() in cp_cool.stdout
+        assert "--train-samples 209960448" in cp_cool.stdout
+        assert "--lr-decay-samples 130622976" in cp_cool.stdout
+        assert "PURO_REGMIX_REQUIRED_SAMPLES=134277120" in cp_cool.stdout
+
+        cp_cma_cool = run_launcher({"RECIPE": alias, "STAGE": "cma", "MODE": "transition", "CMA_POLICY": "official_lr"})
+        assert cp_cma_cool.returncode == 0, cp_cma_cool.stderr
+        assert "--load " + (run_dir / "ckpt_p2_Cplus_cool").as_posix() in cp_cma_cool.stdout
+        assert "--save " + (run_dir / "ckpt_cma_Cplus_cool").as_posix() in cp_cma_cool.stdout
+        assert "--ckpt-step 132000" in cp_cma_cool.stdout and "4.077697481654596e-05" in cp_cma_cool.stdout
+
+    assert run_launcher({"RECIPE": "B", "STAGE": "p2", "MODE": "transition", "CMA_POLICY": "bogus"}).returncode != 0
+    for n_rec in ("1", "2"):
+        brec = run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "PP_LAYOUT": "Et*17|t*11L", "BLOCK_RECOMPUTE_LAYERS": n_rec})
+        assert brec.returncode == 0, brec.stderr
+        assert f"BLOCK_RECOMPUTE_LAYERS={n_rec}" in brec.stdout
+        assert f"--recompute-granularity full --recompute-method block --recompute-num-layers {n_rec}" in brec.stdout
+    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "BLOCK_RECOMPUTE_LAYERS": "3"}).returncode != 0
+    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "BLOCK_RECOMPUTE_LAYERS": "1", "SELECTIVE_RECOMPUTE": "1"}).returncode != 0
+    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "SELECTIVE_RECOMPUTE": "2"}).returncode != 0
+    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "PURO_BF16_COMM_ALLREDUCE": "2"}).returncode != 0
+    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "PURO_NO_BATCH_P2P_SYNC": "2"}).returncode != 0
+
+    # 5. Exact schedule parity (legacy + official_lr across all 5 recipes) + repo hygiene
     sh = LAUNCHER.read_text(encoding="utf-8")
     rpb = 1e9 / lrs.SEQ_LEN
-    for key, pat_key, sched in [
-        ("A", "A", lrs.compute_schedule("A", 107_271_876, int(round(560.0 * rpb)))),
-        ("B+", r"B\+\|B_PLUS", lrs.compute_schedule("B+", int(round(350.0 * rpb)), int(round(660.0 * rpb)))),
-        ("B", "B", lrs.compute_schedule("B", int(round(350.0 * rpb)), int(round(576.55 * rpb)))),
-        ("C", "C", lrs.compute_schedule("C", int(round(310.0 * rpb)), int(round(530.0 * rpb)))),
+    for key, pat_key, p1_r, p2_r in [
+        ("A", "A", 107_271_876, int(round(560.0 * rpb))),
+        ("B+", r"B\+\|B_PLUS", int(round(350.0 * rpb)), int(round(660.0 * rpb))),
+        ("B", "B", int(round(350.0 * rpb)), int(round(576.55 * rpb))),
+        ("C+", r"C\+\|C_PLUS", int(round(310.0 * rpb)), int(round(550.0 * rpb))),
+        ("C", "C", int(round(310.0 * rpb)), int(round(530.0 * rpb))),
     ]:
+        sched_leg = lrs.compute_schedule(key, p1_r, p2_r, cma_policy="legacy")
+        sched_cool = lrs.compute_schedule(key, p1_r, p2_r, cma_policy="official_lr")
         blk = re.search(rf"\n  {pat_key}\)(.*?)\n    ;;", sh, flags=re.S).group(1)
         vals = dict(re.findall(r"([A-Z0-9_]+)=\"?([^\s\"]+)\"?", blk))
-        assert int(vals["P1_STEPS"]) == sched.p1_steps
-        assert int(vals["P1_SAMPLES"]) == sched.p1_samples
-        assert int(vals["P2_SAMPLES"]) == sched.p2_samples
-        assert int(vals["TOTAL_STEPS"]) == sched.total_steps
-        assert int(vals["TOTAL_SAMPLES"]) == sched.total_samples
-        assert int(vals["CMA_ENTRY_STEP"]) == sched.cma_entry_global_step
-        assert abs(float(vals["P1_TERM_LR"]) - sched.p1_terminal_lr) < 1e-11
-        assert abs(float(vals["CMA_CONST_LR"]) - sched.cma_constant_lr) < 1e-11
+        assert int(vals["P1_STEPS"]) == sched_leg.p1_steps
+        assert int(vals["P1_SAMPLES"]) == sched_leg.p1_samples
+        assert int(vals["P2_SAMPLES"]) == sched_leg.p2_samples
+        assert int(vals["P2_LR_DECAY_SAMPLES_COOL"]) == sched_cool.p2_lr_decay_samples
+        assert int(vals["TOTAL_STEPS"]) == sched_leg.total_steps
+        assert int(vals["TOTAL_SAMPLES"]) == sched_leg.total_samples
+        assert int(vals["CMA_ENTRY_STEP"]) == sched_leg.cma_entry_global_step
+        assert abs(float(vals["P1_TERM_LR"]) - sched_leg.p1_terminal_lr) < 1e-11
+        assert abs(float(vals["CMA_CONST_LR_LEGACY"]) - sched_leg.cma_constant_lr) < 1e-11
+        assert abs(float(vals["CMA_CONST_LR_COOL"]) - sched_cool.cma_constant_lr) < 1e-11
     # Hygiene: ensure no hardcoded public IPv4 addresses or user home directories leak into launcher
     assert not re.search(r"(?<!127\.0\.0\.)\b(?:10|101|172|192)\.\d+\.\d+\.\d+\b", sh)
     assert "/home/" not in sh
@@ -918,10 +1102,14 @@ def test_opencompass_parity_audit_and_budget_tracker(tmp_path: Path):
     for req in ("SuperGLUE_BoolQ_few_shot_ppl", "commonsenseqa_ppl_5shot_base_cf", "mmlu_pro_hf_official_5shot_cot_gen", "bbh_gen_4shot", "sanitized_mbpp_gen_830460"):
         assert req in cfg_txt
 
-    # Operational budget tracker matches Recipe B+ 37.2% savings at 20,826.7 tok/s/GPU with 5% overhead
+    # Operational budget tracker derives exact integer sample budgets (P2-06)
+    assert sum(aop.RECIPE_TOKENS_B["C+"]) == pytest.approx(209_960_448 * 4096 / 1e9, rel=1e-12)
     rows = {r["recipe"]: r for r in aop.compute_budget_dashboard(20826.7, overhead_mult=1.05, num_gpus=96)}
     assert rows["B+"]["passes_30pct_bar"] and 36.5 < rows["B+"]["saving_pct"] < 38.0
     assert rows["B"]["passes_30pct_bar"] and 41.5 < rows["B"]["saving_pct"] < 43.0
+    assert rows["C+"]["passes_30pct_bar"] and 46.0 < rows["C+"]["saving_pct"] < 47.0
+    rows_fast = {r["recipe"]: r for r in aop.compute_budget_dashboard(22523.0, overhead_mult=1.05, num_gpus=96)}
+    assert rows_fast["C+"]["saving_pct"] > 50.0
 
 
 def test_g4_preflight_wrapper_hardened_guards(tmp_path: Path):
@@ -954,12 +1142,38 @@ def test_g4_preflight_wrapper_hardened_guards(tmp_path: Path):
     assert run_g4({"NODE_RANK": "0", "LOG_INTERVAL": "0"}).returncode != 0
     assert run_g4({"NODE_RANK": "0", "STEPS": "5", "LOG_INTERVAL": "10"}).returncode != 0
     assert run_g4({"NODE_RANK": "0", "NGPU": "0"}).returncode != 0
+    assert run_g4({"NODE_RANK": "0", "EXTENDED_SWEEP": "2"}).returncode != 0
+    assert run_g4({"NODE_RANK": "0", "MASTER_ADDR": "127.0.1.1"}).returncode != 0
+    assert run_g4({"NODE_RANK": "0", "MASTER_ADDR": "::1"}).returncode != 0
+    assert run_g4({"NODE_RANK": "0", "MASTER_ADDR": "[::1]"}).returncode != 0
 
-    # 2. Valid 8-node + bucket sweep dry-run MUST strip ALL --save/--load/--ckpt-* flags, default TIMING_LOG_LEVEL=0, and pin MBS=2!
-    ok = run_g4({"NODE_RANK": "3", "BUCKET_SWEEP": "1", "STEPS": "40", "MICRO_BATCH": "4", "SELECTIVE_RECOMPUTE": "1"})
+    # 2a. Default prioritized G4 matrix: 4 cases (G4_1..G4_4), stripping ALL checkpoint flags!
+    d4 = run_g4({"NODE_RANK": "1", "STEPS": "40"})
+    assert d4.returncode == 0, d4.stderr
+    assert "TIMING_LOG_LEVEL=0" in d4.stdout and "CASES=4" in d4.stdout
+    assert "name=G4_1_16_12_bf16s2" in d4.stdout and "name=G4_2_17_11_1Lrec_bf16s1" in d4.stdout
+    assert "name=G4_3_17_11_0Lrec_bf16s1" in d4.stdout and "name=G4_4_17_11_1Lrec_bf16s1_nop2p" in d4.stdout
+    # 0L cases (G4_1, G4_3) MUST NOT have recompute flags; 1L cases (G4_2, G4_4) MUST have block recompute!
+    case_lines = [ln for ln in d4.stdout.splitlines() if ln.strip().startswith("cmd:")]
+    assert len(case_lines) == 4
+    assert "--recompute-granularity" not in case_lines[0] and "--recompute-granularity" not in case_lines[2]
+    assert "--recompute-granularity full --recompute-method block --recompute-num-layers 1" in case_lines[1]
+    assert "--recompute-granularity full --recompute-method block --recompute-num-layers 1" in case_lines[3]
+
+    # 2b. Valid 8-node + bucket + extended sweep dry-run MUST strip ALL --save/--load/--ckpt-* flags,
+    # pin MBS=2/recompute, AND isolate per-case nop2p treatment even when PURO_NO_BATCH_P2P_SYNC=1 is inherited (P1-03)!
+    ok = run_g4({
+        "NODE_RANK": "3", "BUCKET_SWEEP": "1", "EXTENDED_SWEEP": "1",
+        "STEPS": "40", "MICRO_BATCH": "4", "SELECTIVE_RECOMPUTE": "1",
+        "BLOCK_RECOMPUTE_LAYERS": "2", "PURO_NO_BATCH_P2P_SYNC": "1",
+    })
     assert ok.returncode == 0, ok.stderr
-    assert "TIMING_LOG_LEVEL=0" in ok.stdout and "CASES=5" in ok.stdout
-    assert "--micro-batch-size 2" in ok.stdout and "--recompute-granularity" not in ok.stdout
+    assert "TIMING_LOG_LEVEL=0" in ok.stdout and "CASES=8" in ok.stdout
+    nop2p_values = [int(m) for m in re.findall(r"\bnop2p=(\d+)\b", ok.stdout)]
+    assert nop2p_values == [0, 0, 0, 1, 0, 0, 0, 0]
+    assert "--micro-batch-size 2" in ok.stdout and "--recompute-granularity selective" not in ok.stdout
+    assert "name=G4_5_18_10_1Lrec_bf16s1" in ok.stdout and "name=G4_6_18_10_2Lrec_bf16s1" in ok.stdout
+    assert "--recompute-num-layers 2" in ok.stdout
     assert "--exit-interval 40" in ok.stdout and "--ddp-bucket-size 25000000" in ok.stdout and "--ddp-bucket-size 64000000" in ok.stdout
     for forbidden in ("--save ", "--save-interval", "--non-persistent-save-interval", "--non-persistent-ckpt-num-to-keep", "--load ", "--ckpt-format"):
         assert forbidden not in ok.stdout, f"Checkpoint flag leaked into speed-only G4 preflight: {forbidden}"

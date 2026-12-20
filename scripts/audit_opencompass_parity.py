@@ -88,12 +88,16 @@ OFFICIAL_PURO15_SPECS: Tuple[BenchmarkSpec, ...] = (
 
 DUAL_CF_MCF_KEYS: Tuple[str, ...] = tuple(b.key for b in OFFICIAL_PURO15_SPECS if b.supports_cf_mcf)
 
-# Exact batch-aligned token counts (GBS=1536, SEQ=4096) matching scripts/launch_puro2b_5090.sh
+# Exact batch-aligned integer sample counts (GBS=1536, SEQ=4096) matching scripts/launch_puro2b_5090.sh
+RECIPE_SAMPLES: Dict[str, tuple[int, int]] = {
+    "A": (107_271_168, 136_717_824),
+    "B+": (85_449_216, 161_132_544),
+    "B": (85_449_216, 140_759_040),
+    "C+": (75_683_328, 134_277_120),
+    "C": (75_683_328, 129_394_176),
+}
 RECIPE_TOKENS_B: Dict[str, tuple[float, float]] = {
-    "A": (439.383, 559.996),      # 999.379B
-    "B+": (350.000, 659.999),     # 1009.999B
-    "B": (350.000, 576.549),      # 926.549B
-    "C": (309.999, 529.999),      # 839.997B
+    k: (p1 * 4096 / 1e9, p2 * 4096 / 1e9) for k, (p1, p2) in RECIPE_SAMPLES.items()
 }
 
 
