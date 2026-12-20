@@ -129,8 +129,8 @@ if [[ ! $SELECTIVE_RECOMPUTE =~ ^[01]$ ]]; then
   echo "[launch_puro2b_5090] ERROR: SELECTIVE_RECOMPUTE must be 0 or 1 (got '$SELECTIVE_RECOMPUTE')" >&2
   exit 2
 fi
-if [[ ! $BLOCK_RECOMPUTE_LAYERS =~ ^[012]$ ]]; then
-  echo "[launch_puro2b_5090] ERROR: BLOCK_RECOMPUTE_LAYERS must be 0, 1, or 2 (got '$BLOCK_RECOMPUTE_LAYERS')" >&2
+if [[ ! $BLOCK_RECOMPUTE_LAYERS =~ ^[0123]$ ]]; then
+  echo "[launch_puro2b_5090] ERROR: BLOCK_RECOMPUTE_LAYERS must be 0, 1, 2, or 3 (got '$BLOCK_RECOMPUTE_LAYERS')" >&2
   exit 2
 fi
 if (( BLOCK_RECOMPUTE_LAYERS > 0 && SELECTIVE_RECOMPUTE == 1 )); then
@@ -377,8 +377,8 @@ if [[ -n $P1_STOP_STEP ]]; then
     echo "[launch_puro2b_5090] ERROR: P1_STOP_STEP is only permitted for STAGE=p1 (got STAGE=$STAGE P1_STOP_STEP=$P1_STOP_STEP)" >&2
     exit 2
   fi
-  if [[ ! $P1_STOP_STEP =~ ^[1-9][0-9]*$ ]]; then
-    echo "[launch_puro2b_5090] ERROR: P1_STOP_STEP must be a canonical positive integer (got '$P1_STOP_STEP')" >&2
+  if [[ ! $P1_STOP_STEP =~ ^[1-9][0-9]{0,4}$ ]]; then
+    echo "[launch_puro2b_5090] ERROR: P1_STOP_STEP must be a canonical 1..5 digit positive integer (got '$P1_STOP_STEP')" >&2
     exit 2
   fi
   if (( P1_STOP_STEP > P1_STEPS )); then

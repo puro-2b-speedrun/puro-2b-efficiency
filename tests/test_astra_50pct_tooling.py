@@ -459,6 +459,7 @@ def test_launcher_g1_lifecycle_allowlist_and_completed_stage_guards(tmp_path: Pa
     assert run_launcher({"RUN_DIR": lc_run.as_posix(), "RECIPE": "B", "STAGE": "p1", "MODE": "resume", "P1_STOP_STEP": "49000", "CHECK_CKPT_LIFECYCLE": "1", "PYTHON_BIN": sys.executable}).returncode != 0
     assert run_launcher({"RECIPE": "C", "STAGE": "p1", "MODE": "fresh", "P1_STOP_STEP": "49274"}).returncode != 0
     assert run_launcher({"RECIPE": "C", "STAGE": "p1", "MODE": "fresh", "P1_STOP_STEP": "01150"}).returncode != 0
+    assert run_launcher({"RECIPE": "C", "STAGE": "p1", "MODE": "fresh", "P1_STOP_STEP": "18446744073709552766"}).returncode != 0
     assert run_launcher({"RECIPE": "C", "STAGE": "p2", "MODE": "transition", "P1_STOP_STEP": "1150"}).returncode != 0
 
     # 4c. Fresh P1 rejected when ONLY non_persistent tracker exists OR when external LOAD_PATH is set!
@@ -617,12 +618,12 @@ def test_launcher_g1_lifecycle_allowlist_and_completed_stage_guards(tmp_path: Pa
         assert "--ckpt-step 132000" in cp_cma_cool.stdout and "4.077697481654596e-05" in cp_cma_cool.stdout
 
     assert run_launcher({"RECIPE": "B", "STAGE": "p2", "MODE": "transition", "CMA_POLICY": "bogus"}).returncode != 0
-    for n_rec in ("1", "2"):
-        brec = run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "PP_LAYOUT": "Et*17|t*11L", "BLOCK_RECOMPUTE_LAYERS": n_rec})
+    for n_rec in ("1", "2", "3"):
+        brec = run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "PP_LAYOUT": "Et*18|t*10L", "BLOCK_RECOMPUTE_LAYERS": n_rec})
         assert brec.returncode == 0, brec.stderr
         assert f"BLOCK_RECOMPUTE_LAYERS={n_rec}" in brec.stdout
         assert f"--recompute-granularity full --recompute-method block --recompute-num-layers {n_rec}" in brec.stdout
-    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "BLOCK_RECOMPUTE_LAYERS": "3"}).returncode != 0
+    assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "BLOCK_RECOMPUTE_LAYERS": "4"}).returncode != 0
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "BLOCK_RECOMPUTE_LAYERS": "1", "SELECTIVE_RECOMPUTE": "1"}).returncode != 0
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "SELECTIVE_RECOMPUTE": "2"}).returncode != 0
     assert run_launcher({"RECIPE": "B", "STAGE": "p1", "MODE": "fresh", "PURO_BF16_COMM_ALLREDUCE": "2"}).returncode != 0
@@ -1147,18 +1148,20 @@ def test_g4_preflight_wrapper_hardened_guards(tmp_path: Path):
     assert run_g4({"NODE_RANK": "0", "MASTER_ADDR": "::1"}).returncode != 0
     assert run_g4({"NODE_RANK": "0", "MASTER_ADDR": "[::1]"}).returncode != 0
 
-    # 2a. Default prioritized G4 matrix: 4 cases (G4_1..G4_4), stripping ALL checkpoint flags!
+    # 2a. Default prioritized G4 matrix: 5 cases (G4_1..G4_5, 18|10 3L before 2L), stripping ALL checkpoint flags!
     d4 = run_g4({"NODE_RANK": "1", "STEPS": "40"})
     assert d4.returncode == 0, d4.stderr
-    assert "TIMING_LOG_LEVEL=0" in d4.stdout and "CASES=4" in d4.stdout
+    assert "TIMING_LOG_LEVEL=0" in d4.stdout and "CASES=5" in d4.stdout
     assert "name=G4_1_16_12_bf16s2" in d4.stdout and "name=G4_2_17_11_1Lrec_bf16s1" in d4.stdout
-    assert "name=G4_3_17_11_0Lrec_bf16s1" in d4.stdout and "name=G4_4_17_11_1Lrec_bf16s1_nop2p" in d4.stdout
-    # 0L cases (G4_1, G4_3) MUST NOT have recompute flags; 1L cases (G4_2, G4_4) MUST have block recompute!
+    assert "name=G4_3_18_10_3Lrec_bf16s1" in d4.stdout and "name=G4_4_18_10_2Lrec_bf16s1" in d4.stdout
+    assert "name=G4_5_18_10_2Lrec_bf16s1_nop2p" in d4.stdout
     case_lines = [ln for ln in d4.stdout.splitlines() if ln.strip().startswith("cmd:")]
-    assert len(case_lines) == 4
-    assert "--recompute-granularity" not in case_lines[0] and "--recompute-granularity" not in case_lines[2]
+    assert len(case_lines) == 5
+    assert "--recompute-granularity" not in case_lines[0]
     assert "--recompute-granularity full --recompute-method block --recompute-num-layers 1" in case_lines[1]
-    assert "--recompute-granularity full --recompute-method block --recompute-num-layers 1" in case_lines[3]
+    assert "--recompute-granularity full --recompute-method block --recompute-num-layers 3" in case_lines[2]
+    assert "--recompute-granularity full --recompute-method block --recompute-num-layers 2" in case_lines[3]
+    assert "--recompute-granularity full --recompute-method block --recompute-num-layers 2" in case_lines[4]
 
     # 2b. Valid 8-node + bucket + extended sweep dry-run MUST strip ALL --save/--load/--ckpt-* flags,
     # pin MBS=2/recompute, AND isolate per-case nop2p treatment even when PURO_NO_BATCH_P2P_SYNC=1 is inherited (P1-03)!
@@ -1170,10 +1173,11 @@ def test_g4_preflight_wrapper_hardened_guards(tmp_path: Path):
     assert ok.returncode == 0, ok.stderr
     assert "TIMING_LOG_LEVEL=0" in ok.stdout and "CASES=8" in ok.stdout
     nop2p_values = [int(m) for m in re.findall(r"\bnop2p=(\d+)\b", ok.stdout)]
-    assert nop2p_values == [0, 0, 0, 1, 0, 0, 0, 0]
+    assert nop2p_values == [0, 0, 0, 0, 1, 0, 0, 0]
     assert "--micro-batch-size 2" in ok.stdout and "--recompute-granularity selective" not in ok.stdout
-    assert "name=G4_5_18_10_1Lrec_bf16s1" in ok.stdout and "name=G4_6_18_10_2Lrec_bf16s1" in ok.stdout
-    assert "--recompute-num-layers 2" in ok.stdout
+    assert "name=G4_6_17_11_0Lrec_bf16s1" in ok.stdout and "18_10_1Lrec" not in ok.stdout
+    assert "name=G4_b25m_18_10_2Lrec_bf16s1" in ok.stdout and "name=G4_b64m_18_10_2Lrec_bf16s1" in ok.stdout
+    assert "--recompute-num-layers 3" in ok.stdout and "--recompute-num-layers 2" in ok.stdout
     assert "--exit-interval 40" in ok.stdout and "--ddp-bucket-size 25000000" in ok.stdout and "--ddp-bucket-size 64000000" in ok.stdout
     for forbidden in ("--save ", "--save-interval", "--non-persistent-save-interval", "--non-persistent-ckpt-num-to-keep", "--load ", "--ckpt-format"):
         assert forbidden not in ok.stdout, f"Checkpoint flag leaked into speed-only G4 preflight: {forbidden}"

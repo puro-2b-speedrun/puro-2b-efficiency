@@ -4,12 +4,13 @@
 # Runs Astra's prioritized Gate G4.1 multi-node topology & communication sweep at real production
 # GBS=1536, MBS=2, PP=2, FA2 (NVTE_FLASH_ATTN_V4=0), native allocator, with per-node
 # nvidia-smi driver-free VRAM telemetry and per-node FlashAttention version verification:
-#   - G4-1: Et*16|t*12L, 2-slot BF16 comm, 0L recompute (production fallback)
-#   - G4-2: Et*17|t*11L, 1-slot BF16 comm, 1L block recompute (primary B3 candidate)
-#   - G4-3: Et*17|t*11L, 1-slot BF16 comm, 0L recompute (fastest if VRAM >= 1.5 GiB at DP32/48)
-#   - G4-4: Et*17|t*11L, 1-slot BF16 comm, 1L block recompute, NO_BATCH_P2P_SYNC=1 (isolated challenger)
-#   - Optional EXTENDED_SWEEP=1: adds G4-5 (18|10 1L-rec) and G4-6 (18|10 2L-rec)
-#   - Optional BUCKET_SWEEP=1: 25M and 64M DDP bucket sizes on 17|11 1L-rec 1-slot BF16
+#   - G4-1: Et*16|t*12L, 2-slot BF16 comm, 0L recompute (established fallback)
+#   - G4-2: Et*17|t*11L, 1-slot BF16 comm, 1L block recompute (reference)
+#   - G4-3: Et*18|t*10L, 1-slot BF16 comm, 3L block recompute (memory-safe challenger, run before 2L)
+#   - G4-4: Et*18|t*10L, 1-slot BF16 comm, 2L block recompute (primary speed candidate)
+#   - G4-5: Et*18|t*10L, 1-slot BF16 comm, 2L block recompute, NO_BATCH_P2P_SYNC=1 (isolated max-speed challenger)
+#   - Optional EXTENDED_SWEEP=1: adds G4-6 (Et*17|t*11L, 0L recompute)
+#   - Optional BUCKET_SWEEP=1: 25M and 64M DDP bucket sizes on Et*18|t*10L 2L-rec 1-slot BF16
 #
 # Safety & fairness guarantees:
 #   - Speed-only sweep: strips ALL --save/--load/--ckpt-* flags before launching pretrain_gpt.py
@@ -122,24 +123,25 @@ if [[ ! -f "$LAUNCHER" ]]; then
 fi
 
 # Format: name|p0|p1|bf16_wire|bf16_slots|block_recomp_layers|no_batch_p2p_sync|ddp_bucket_size
-# Per-case no_batch_p2p_sync treatment is hardcoded (0 baseline, 1 ONLY on G4_4) so inherited env
+# Per-case no_batch_p2p_sync treatment is hardcoded (0 baseline, 1 ONLY on G4_5) so inherited env
 # can never silently contaminate the isolated P2P synchronization comparison.
+# G4_3 (18|10 3L) runs BEFORE G4_4 (18|10 2L) so a tight-VRAM abort on 2L cannot skip 3L.
 CASES=(
   "G4_1_16_12_bf16s2|Et*16|t*12L|1|2|0|0|0"
   "G4_2_17_11_1Lrec_bf16s1|Et*17|t*11L|1|1|1|0|0"
-  "G4_3_17_11_0Lrec_bf16s1|Et*17|t*11L|1|1|0|0|0"
-  "G4_4_17_11_1Lrec_bf16s1_nop2p|Et*17|t*11L|1|1|1|1|0"
+  "G4_3_18_10_3Lrec_bf16s1|Et*18|t*10L|1|1|3|0|0"
+  "G4_4_18_10_2Lrec_bf16s1|Et*18|t*10L|1|1|2|0|0"
+  "G4_5_18_10_2Lrec_bf16s1_nop2p|Et*18|t*10L|1|1|2|1|0"
 )
 if [[ $EXTENDED_SWEEP == 1 ]]; then
   CASES+=(
-    "G4_5_18_10_1Lrec_bf16s1|Et*18|t*10L|1|1|1|0|0"
-    "G4_6_18_10_2Lrec_bf16s1|Et*18|t*10L|1|1|2|0|0"
+    "G4_6_17_11_0Lrec_bf16s1|Et*17|t*11L|1|1|0|0|0"
   )
 fi
 if [[ $BUCKET_SWEEP == 1 ]]; then
   CASES+=(
-    "G4_b25m_17_11_1Lrec_bf16s1|Et*17|t*11L|1|1|1|0|25000000"
-    "G4_b64m_17_11_1Lrec_bf16s1|Et*17|t*11L|1|1|1|0|64000000"
+    "G4_b25m_18_10_2Lrec_bf16s1|Et*18|t*10L|1|1|2|0|25000000"
+    "G4_b64m_18_10_2Lrec_bf16s1|Et*18|t*10L|1|1|2|0|64000000"
   )
 fi
 
