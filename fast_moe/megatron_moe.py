@@ -8,6 +8,9 @@ environment; when unset or 0, upstream Puro-Megatron behavior is unchanged.
 from __future__ import annotations
 
 import os
+import warnings
+from functools import cache
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -73,6 +76,17 @@ def newton_schulz_batched_3d(
     return X
 
 
+@cache
+def _warn_bf16_grouped_mm(device: torch.device) -> None:
+    if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 12:
+        warnings.warn(
+            "FastGroupedMoE v3 BF16 uses torch._grouped_mm, which can synchronize "
+            "with the CPU on sm_120+ (including RTX 5090).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+
 def build_fast_grouped_experts(num_local_experts: int, config):
     """Build a MegatronModule holding batched 3D expert weights for torch._grouped_mm."""
     from megatron.core.transformer.module import MegatronModule
@@ -131,7 +145,17 @@ def build_fast_grouped_experts(num_local_experts: int, config):
             if fp8_meta is not None:
                 from .fp8_triton_ops import fast_fp8_grouped_experts_forward
 
-                probs, tok_ids, dst_row, inv_dst, counts, pad_starts, pad_counts, pad_offs, m_pad_max, topk = fp8_meta
+                if len(fp8_meta) == 11:
+                    (
+                        probs, tok_ids, dst_row, inv_dst, counts,
+                        pad_starts, pad_counts, pad_offs, m_pad_max, topk, tile_meta,
+                    ) = fp8_meta
+                else:
+                    (
+                        probs, tok_ids, dst_row, inv_dst, counts,
+                        pad_starts, pad_counts, pad_offs, m_pad_max, topk,
+                    ) = fp8_meta
+                    tile_meta = None
                 return fast_fp8_grouped_experts_forward(
                     x_in,
                     probs,
@@ -146,12 +170,15 @@ def build_fast_grouped_experts(num_local_experts: int, config):
                     pad_offs,
                     m_pad_max,
                     topk,
+                    tile_meta=tile_meta,
                 )
             if self.training and os.environ.get("PURO_NVFP4_SIM", "0") == "1":
                 from .nvfp4_sim import nvfp4_sim_active, nvfp4_grouped_mm_sim
 
                 if nvfp4_sim_active():
                     return nvfp4_grouped_mm_sim(x_in, self.weight_fc1, self.weight_fc2, offs, triton_swiglu)
+            if x_in.dtype == torch.bfloat16:
+                _warn_bf16_grouped_mm(x_in.device)
             fc1_out = torch._grouped_mm(x_in, self.weight_fc1.transpose(1, 2), offs=offs)
             act_out = triton_swiglu(fc1_out)
             return torch._grouped_mm(act_out, self.weight_fc2.transpose(1, 2), offs=offs)
@@ -159,8 +186,39 @@ def build_fast_grouped_experts(num_local_experts: int, config):
     return FastGroupedExperts(num_local_experts, config)
 
 
+class _RouterLinearFn(torch.autograd.Function):
+    """Memory-lean high-precision router projection: saves BF16 (x, w) and upcasts on-the-fly."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w: torch.Tensor, dt: torch.dtype):
+        ctx.save_for_backward(x, w)
+        ctx.dt = dt
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            return F.linear(x.to(dt), w.to(dt))
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, w = ctx.saved_tensors
+        dt = ctx.dt
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            g = grad_out.to(dt)
+            gx = (g @ w.to(dt)).to(x.dtype) if ctx.needs_input_grad[0] else None
+            gw = (g.t() @ x.to(dt)).to(w.dtype) if ctx.needs_input_grad[1] else None
+        return gx, gw, None
+
+
+def _router_logits(
+    x_2d: torch.Tensor, router_w: torch.Tensor, router_dtype: str | torch.dtype | None
+) -> torch.Tensor:
+    if router_dtype in ("fp32", torch.float32):
+        return _RouterLinearFn.apply(x_2d, router_w, torch.float32)
+    if router_dtype in ("fp64", torch.float64):
+        return _RouterLinearFn.apply(x_2d, router_w, torch.float64)
+    return F.linear(x_2d, router_w.to(x_2d.dtype))
+
+
 def fast_moe_layer_forward(moe_layer, hidden_states: torch.Tensor, padding_mask=None):
-    """Zero-host-sync, zero-atomic GPU forward pass for EP=1, TP=1 MoELayer.
+    """GPU forward pass for EP=1, TP=1 MoELayer with zero-atomic permutation.
 
     Reuses ``moe_layer.router.weight`` directly so parameter names, optimizer routing
     (AdamW for router), and aux_loss logging stay fully compatible with Puro-Megatron.
@@ -186,9 +244,10 @@ def fast_moe_layer_forward(moe_layer, hidden_states: torch.Tensor, padding_mask=
     for hook in moe_layer.router._forward_pre_hooks.values():
         hook(moe_layer.router, (x_2d,))
 
-    # 1. Router gating (reusing moe_layer.router.weight; compute matmul in input dtype, softmax/sigmoid in FP32)
+    # 1. Project in the configured router dtype, then score in FP32.
     router_w = moe_layer.router.weight
-    logits_raw = F.linear(x_2d, router_w.to(x_2d.dtype))
+    router_dtype = getattr(cfg, "moe_router_dtype", None)
+    logits_raw = _router_logits(x_2d, router_w, router_dtype)
     use_sigmoid = getattr(cfg, "moe_router_score_function", "softmax") == "sigmoid"
     use_alf_bias = getattr(cfg, "moe_router_enable_expert_bias", False) and moe_layer.router.expert_bias is not None
     need_pi = moe_layer.training and torch.is_grad_enabled()
@@ -247,11 +306,12 @@ def fast_moe_layer_forward(moe_layer, hidden_states: torch.Tensor, padding_mask=
     use_fp8_experts = os.environ.get("PURO_FAST_MOE_FP8", "0") == "1"
 
     # 2. GPU-only routing indices (zero host sync)
+    tile_meta = None
     if use_fp8_experts:
         from .fp8_triton_ops import compute_padded_routing_indices
 
-        tok_ids, dst_row, inv_order, counts, pad_starts, pad_counts, pad_offs, m_pad_max = (
-            compute_padded_routing_indices(topk_idx, E, align=16)
+        tok_ids, dst_row, inv_order, counts, pad_starts, pad_counts, pad_offs, m_pad_max, tile_meta = (
+            compute_padded_routing_indices(topk_idx, E, align=16, return_tile_meta=True)
         )
         offs = pad_offs
     else:
@@ -333,7 +393,10 @@ def fast_moe_layer_forward(moe_layer, hidden_states: torch.Tensor, padding_mask=
 
     # 4. Zero-atomic Triton permute -> experts.__call__ (triggers DDP pre-hook!) -> weighted unpermute
     if use_fp8_experts:
-        fp8_meta = (probs, tok_ids, dst_row, inv_order, counts, pad_starts, pad_counts, pad_offs, m_pad_max, k)
+        fp8_meta = (
+            probs, tok_ids, dst_row, inv_order, counts,
+            pad_starts, pad_counts, pad_offs, m_pad_max, k, tile_meta,
+        )
         out = moe_layer.experts(x_2d, offs, fp8_meta)
     else:
         x_perm = fast_moe_permute(x_2d, tok_ids, inv_order, k)
