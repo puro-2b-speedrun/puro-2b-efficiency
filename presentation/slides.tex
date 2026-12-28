@@ -1,0 +1,525 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+
+\newcommand{\teamnames}{Changxun Pan, Junhao Huang, Zhengyang Zhang}
+\newcommand{\teamaffil}{Institute for Interdisciplinary Information Sciences (IIIS), Tsinghua University}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[scale=0.95]{tgheros}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{sfmath}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{colortbl}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc}
+\usepackage[most]{tcolorbox}
+\usepackage{hyperref}
+
+\graphicspath{{figures/}}
+
+\definecolor{navy}{HTML}{0B4F78}
+\definecolor{cblue}{HTML}{136F9C}
+\definecolor{sky}{HTML}{2B8CBE}
+\definecolor{lightblue}{HTML}{F0F7FB}
+\definecolor{borderblue}{HTML}{9CC5DC}
+\definecolor{emerald}{HTML}{559922}
+\definecolor{lightemerald}{HTML}{F2F9EC}
+\definecolor{amber}{HTML}{B45309}
+\definecolor{lightamber}{HTML}{FFFBEB}
+\definecolor{rust}{HTML}{C62828}
+\definecolor{lightrust}{HTML}{FEF2F2}
+\definecolor{slatedark}{HTML}{334155}
+\definecolor{muted}{HTML}{64748B}
+\definecolor{softbg}{HTML}{F8FAFC}
+\definecolor{bordergray}{HTML}{CBD5E1}
+\definecolor{ink}{HTML}{0F172A}
+
+\usetheme{default}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{itemize items}{\textcolor{cblue}{\scriptsize$\blacktriangleright$}}
+\setbeamertemplate{itemize subitem}{\textcolor{muted}{\tiny$\bullet$}}
+\setbeamercolor{normal text}{fg=ink,bg=white}
+\setbeamercolor{structure}{fg=navy}
+\setbeamercolor{frametitle}{fg=navy,bg=white}
+\setbeamerfont{frametitle}{series=\bfseries,size=\normalsize}
+\setbeamersize{text margin left=5mm, text margin right=5mm}
+
+\newcount\activeact
+\activeact=0
+\newcommand{\setsec}[1]{\global\activeact=#1}
+
+% Clean 3-section top strip (constant 4.4mm height)
+\setbeamertemplate{headline}{%
+  \leavevmode%
+  \hbox{%
+    \begin{tikzpicture}[inner sep=0pt,outer sep=0pt]
+      \ifnum\activeact>0
+        \fill[softbg] (0,0) rectangle (\paperwidth,4.4mm);
+        \draw[bordergray,line width=0.4pt] (0,0) -- (\paperwidth,0);
+        \ifnum\activeact=1
+          \fill[navy] (0,0) rectangle (0.3333\paperwidth,4.4mm);
+          \node[anchor=center,text=white,font=\scriptsize\bfseries] at (0.1666\paperwidth,2.2mm) {1. Architecture \& MoE (H100)};
+        \else
+          \node[anchor=center,text=muted,font=\scriptsize] at (0.1666\paperwidth,2.2mm) {1. Architecture \& MoE (H100)};
+        \fi
+        \ifnum\activeact=2
+          \fill[cblue] (0,0) ++(0.3333\paperwidth,0) rectangle (0.6666\paperwidth,4.4mm);
+          \node[anchor=center,text=white,font=\scriptsize\bfseries] at (0.5\paperwidth,2.2mm) {2. Data, Eval \& Scaling (H100)};
+        \else
+          \node[anchor=center,text=muted,font=\scriptsize] at (0.5\paperwidth,2.2mm) {2. Data, Eval \& Scaling (H100)};
+        \fi
+        \ifnum\activeact=3
+          \fill[emerald] (0.6666\paperwidth,0) rectangle (\paperwidth,4.4mm);
+          \node[anchor=center,text=white,font=\scriptsize\bfseries] at (0.8333\paperwidth,2.2mm) {3. Real RTX 5090 Deployment};
+        \else
+          \node[anchor=center,text=muted,font=\scriptsize] at (0.8333\paperwidth,2.2mm) {3. Real RTX 5090 Deployment};
+        \fi
+      \else
+        \fill[white] (0,0) rectangle (\paperwidth,4.4mm);
+      \fi
+    \end{tikzpicture}%
+  }%
+}
+
+\setbeamertemplate{frametitle}{%
+  \vspace{1.4mm}%
+  {\large\bfseries\color{navy}\insertframetitle}\\[-2pt]
+  {\color{bordergray}\rule{\textwidth}{0.55pt}}%
+  \vspace{-1.6mm}%
+}
+
+\setbeamertemplate{footline}{%
+  \leavevmode%
+  \hbox{%
+    \begin{tikzpicture}[inner sep=0pt,outer sep=0pt]
+      \fill[white] (0,0) rectangle (\paperwidth,4.6mm);
+      \draw[bordergray,line width=0.4pt] (5mm,4.5mm) -- (\paperwidth-5mm,4.5mm);
+      \node[anchor=west,font=\scriptsize,text=muted] at (5mm,2.1mm)
+        {Improving the Compute Efficiency of Puro-2B $\cdot$ LLMs from Scratch (Fall 2026)};
+      \node[anchor=east,font=\scriptsize\bfseries,text=navy] at (\paperwidth-5mm,2.1mm)
+        {\insertframenumber\ / \inserttotalframenumber};
+    \end{tikzpicture}%
+  }%
+}
+
+\newtcolorbox{notebox}[1][navy]{
+  colback=softbg, colframe=#1, boxrule=0pt, leftrule=2.4pt,
+  arc=1.5pt, left=6pt, right=6pt, top=3pt, bottom=3pt,
+  boxsep=0pt, before skip=1pt, after skip=0pt,
+  fontupper=\scriptsize\color{ink}
+}
+
+\newtcolorbox{cardbox}[3][softbg]{
+  colback=#1, colframe=#2, boxrule=0.55pt,
+  arc=2pt, left=5pt, right=5pt, top=2.8pt, bottom=2.8pt,
+  boxsep=0pt, before skip=0pt, after skip=0pt,
+  title={\scriptsize\bfseries #3}, coltitle=white, colbacktitle=#2,
+  toptitle=1.8pt, bottomtitle=1.8pt,
+  fontupper=\scriptsize\color{ink}
+}
+
+\newcommand{\hl}[1]{\textcolor{navy}{\textbf{#1}}}
+\newcommand{\hlg}[1]{\textcolor{emerald}{\textbf{#1}}}
+\newcommand{\hlr}[1]{\textcolor{rust}{\textbf{#1}}}
+\newcommand{\hla}[1]{\textcolor{amber}{\textbf{#1}}}
+
+\begin{document}
+
+% ----------------------------------------------------------------------------
+% SLIDE 1: TITLE
+% ----------------------------------------------------------------------------
+\setsec{0}
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture,overlay]
+  \node[anchor=north west,inner sep=0pt] at (current page.north west) {%
+    \includegraphics[width=\paperwidth,height=51mm]{hero_banner.jpg}%
+  };
+  \fill[cblue] ($(current page.north west)+(0,-51mm)$) rectangle ($(current page.north east)+(0,-52.4mm)$);
+
+  \node[anchor=west,fill=cblue!80!white,text=white,rounded corners=2pt,inner xsep=6pt,inner ysep=2.2pt,font=\scriptsize\bfseries]
+    at ($(current page.north west)+(7mm,-8.5mm)$)
+    {LLMs from Scratch (Fall 2026) $\cdot$ Speedrun Track $\cdot$ Topic 1};
+
+  \node[anchor=west,text=white,font=\LARGE\bfseries,align=left,text width=98mm]
+    at ($(current page.north west)+(7mm,-22.5mm)$)
+    {Improving the Compute\\Efficiency of Puro-2B};
+  \node[anchor=west,text=white!90!sky,font=\small,align=left,text width=98mm]
+    at ($(current page.north west)+(7mm,-35.6mm)$)
+    {Single-Kernel MoE, Data Curriculum,\\and 32\,GB Multi-Node Co-Design};
+
+  \node[anchor=west,text=white,font=\small\bfseries]
+    at ($(current page.north west)+(7mm,-43.4mm)$)
+    {\teamnames};
+  \node[anchor=west,text=white!80!sky,font=\scriptsize]
+    at ($(current page.north west)+(7mm,-47.6mm)$)
+    {\teamaffil};
+\end{tikzpicture}
+
+\vspace{52mm}
+
+\begin{columns}[T,onlytextwidth]
+  \begin{column}{0.485\textwidth}
+    \begin{tcolorbox}[colback=softbg,colframe=emerald,boxrule=0.6pt,arc=2.5pt,left=8pt,right=8pt,top=5pt,bottom=5pt,boxsep=0pt]
+      {\scriptsize\bfseries\color{muted} H100 COMPUTE REDUCTION}\\[2pt]
+      {\large\bfseries\color{emerald} -42\% to -46\%}\\[2pt]
+      {\scriptsize \texttt{FastGroupedMoE} + \texttt{RegMix-Puro15} + \texttt{Tail-55\%}}
+    \end{tcolorbox}
+  \end{column}
+  \begin{column}{0.485\textwidth}
+    \begin{tcolorbox}[colback=softbg,colframe=navy,boxrule=0.6pt,arc=2.5pt,left=8pt,right=8pt,top=5pt,bottom=5pt,boxsep=0pt]
+      {\scriptsize\bfseries\color{muted} H100 TRUE-2B EVAL}\\[2pt]
+      {\large\bfseries\color{navy} 35.64\% vs 35.28\%}\\[2pt]
+      {\scriptsize \textbf{+0.36\,pp} across all 15 official benchmarks (64,464 questions)}
+    \end{tcolorbox}
+  \end{column}
+\end{columns}
+
+\vspace{3.5mm}
+\centering
+{\scriptsize\color{muted} \texttt{github.com/puro-2b-speedrun/puro-2b-efficiency} \ $\cdot$\ Corpus: \texttt{puro-historical-v1-20261202}}
+\end{frame}
+
+% ----------------------------------------------------------------------------
+% SLIDE 2: MOTIVATION — WHERE PURO-2B SPENDS COMPUTE (BEFORE OVERVIEW!)
+% ----------------------------------------------------------------------------
+\setsec{0}
+\begin{frame}[t]{Motivation: Where Puro-2B Spends Compute}
+  \centering
+  \includegraphics[width=0.97\textwidth,height=0.54\textheight,keepaspectratio]{fig01_bottleneck_audit.pdf}
+
+  \vspace{1.8mm}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.32\textwidth}
+      \begin{cardbox}[softbg]{navy}{1. Dense MLP (54.1\% FLOPs)}
+        At 700 tokens per parameter, Puro-2B is capacity-limited yet spends half its compute in dense FFNs. Sparse MoE lowers FFN cost while doubling capacity.
+      \end{cardbox}
+    \end{column}
+    \begin{column}{0.32\textwidth}
+      \begin{cardbox}[softbg]{cblue}{2. Skewed Phase-1 Mix}
+        Nearly half of Phase 1 (49.2\%) is web and synthetic text, versus 14.1\% Math and Code. Reweighting the same corpus saves tokens with zero external data.
+      \end{cardbox}
+    \end{column}
+    \begin{column}{0.32\textwidth}
+      \begin{cardbox}[softbg]{emerald}{3. Long Phase 2 (73\% GPU-h)}
+        Phase 2 dominates total compute and is sorted from lower to higher quality. Training only on the high-density tail cuts Phase-2 cost without hurting accuracy.
+      \end{cardbox}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ----------------------------------------------------------------------------
+% SLIDE 3: OVERVIEW — CUMULATIVE H100 COMPUTE REDUCTION
+% ----------------------------------------------------------------------------
+\setsec{0}
+\begin{frame}[t]{Our Approach: Cumulative Compute Reduction on H100}
+  \centering
+  \includegraphics[width=0.96\textwidth,height=0.71\textheight,keepaspectratio]{fig00_all_speedups.pdf}
+
+  \vspace{1.8mm}
+  \begin{notebox}[navy]
+    Each lever attacks one bottleneck and stacks cleanly: \texttt{FastGroupedMoE} ($k{=}3$) accelerates both phases (\hl{-10.6\%}), \texttt{RegMix-Puro15} trims Phase 1 (\hl{-15\%}), and \texttt{Tail-55\%} trims Phase 2 (\hl{-45\%}), cutting combined H100 compute by \hlg{42\%} (46\% with $k{=}2$).
+  \end{notebox}
+\end{frame}
+
+% ============================================================================
+% SECTION 1: ARCHITECTURE & MoE (H100)
+% ============================================================================
+
+% ----------------------------------------------------------------------------
+% SLIDE 4: FASTGROUPEDMOE & 3D MUONH
+% ----------------------------------------------------------------------------
+\setsec{1}
+\begin{frame}[t]{Single-Kernel \texttt{FastGroupedMoE} \& 3D \texttt{MuonHyperball}}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.47\textwidth}
+      \centering
+      \begin{tikzpicture}[
+        scale=0.84, transform shape,
+        font=\scriptsize,
+        box/.style={draw=navy, rounded corners=2pt, minimum height=4.6mm, inner sep=2pt, align=center},
+        on/.style={box, fill=cblue, text=white, font=\scriptsize\bfseries},
+        off/.style={box, fill=softbg, draw=bordergray, text=muted},
+        >={Stealth[length=1.6mm]}
+      ]
+        \node[font=\scriptsize\bfseries, text=slatedark] at (0,2.30) {Dense SwiGLU (width 6144)};
+        \node[box, fill=slatedark!85, draw=slatedark, text=white, minimum width=56mm] at (0,1.78) {Dense MLP: $2048 \to 6144 \to 2048$};
+
+        \node[font=\scriptsize\bfseries, text=navy] at (0,1.12) {\texttt{FastGroupedMoE v3} (16$\times$768, 2$\times$ capacity)};
+        \node[box, fill=lightblue, draw=cblue, text=navy, minimum width=56mm, font=\scriptsize\bfseries] (r) at (0,0.60)
+          {Fused Triton Top-$k$ ($k{=}2$: 25\%, $k{=}3$: 37.5\%)};
+
+        \foreach \i/\s/\l in {1/on/E1,2/off/E2,3/on/E3,4/off/E4,5/on/E5,6/off/E6,8/off/E16}{
+          \node[\s, minimum width=6.0mm] (e\i) at ({-3.05+0.68*\i},-0.22) {\l};
+        }
+        \node[text=muted] at ({-3.05+0.68*7},-0.22) {$\cdots$};
+        \draw[->,cblue,thick] (r.south) -- (e1.north);
+        \draw[->,cblue,thick] (r.south) -- (e3.north);
+        \draw[->,cblue,thick] (r.south) -- (e5.north);
+
+        \node[box, fill=lightemerald, draw=emerald, text=emerald, minimum width=56mm, font=\scriptsize\bfseries] (gmm) at (0,-0.96)
+          {3D $[E,2F_e,H]$ $\to$ 1$\times$ \texttt{\_grouped\_mm} (0 sync)};
+      \end{tikzpicture}
+
+      \vspace{1.4mm}
+      \raggedright\scriptsize
+      \begin{itemize}\setlength{\itemsep}{2pt}
+        \item \textbf{3D \texttt{MuonHyperball}:} Projects each of the 16 experts onto its own sphere (separate \texttt{gate}/\texttt{up} orthogonalization, expert LR $\times 0.35$).
+        \item \textbf{Bug (\texttt{optimizer.py:689}):} Megatron's FP32 master-weight copy stripped per-expert flags, so \texttt{MuonH} normalized all 16 experts as \textbf{one shared matrix}—norms drifted \hlr{1.585$\times$} apart (+0.053 nats stall).
+        \item \textbf{Fix:} Forwarding the flags to FP32 master weights restored per-expert spheres (\hlg{1.0025$\times$} ratio) and immediately beat Dense.
+      \end{itemize}
+    \end{column}
+
+    \begin{column}{0.51\textwidth}
+      \centering
+      \includegraphics[width=\textwidth,height=0.58\textheight,keepaspectratio]{fig02_h100_moe_kernel.pdf}
+      \vspace{1.8mm}
+      \begin{notebox}[cblue]
+        Stock \texttt{TEGroupedMLP} loops over experts in Python (2.23$\times$ slower than Dense). Packing all experts into one \texttt{\_grouped\_mm} cuts layer latency by \hl{56\%}, giving \hl{10.6\%} ($k{=}3$) to \hl{16.0\%} ($k{=}2$) end-to-end H100 speedups.
+      \end{notebox}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ----------------------------------------------------------------------------
+% SLIDE 5: RESTORING EXPERT SIGNAL SCALE (ZERO FORMULAS, PURE INTUITION!)
+% ----------------------------------------------------------------------------
+\setsec{1}
+\begin{frame}[t]{Restoring Expert Signal Scale Under \texttt{MuonHyperball}}
+  \begin{notebox}[cblue]
+    Splitting a dense FFN into 16 smaller experts shrinks the MoE output magnitude by 4$\times$. Because \texttt{MuonHyperball} pins every expert's weight norm on a fixed sphere, weights cannot grow back on their own—multiplying router weights by \hl{\texttt{scale=2.5}} restores the signal scale at zero extra compute.
+  \end{notebox}
+
+  \vspace{1.8mm}
+  \centering
+  \includegraphics[width=0.97\textwidth,height=0.55\textheight,keepaspectratio]{fig03_variance_and_true2b.pdf}
+
+  \vspace{1.5mm}
+  \begin{notebox}[navy]
+    On 0.35B, \texttt{scale=2.5} removes \hl{80.7\%} of the early loss gap to Dense. Transferred directly to True-2B (10.5B tokens), $k{=}3$ wins all 19 validation checkpoints and beats Dense by \hlg{+0.56\,pp} (\hlg{35.10\% vs 34.53\%}; HumanEval +5.49\,pp).
+  \end{notebox}
+\end{frame}
+
+% ----------------------------------------------------------------------------
+% SLIDE 6: PURO-NEXT & 25% MIX-MTP (EVERY MODULE EXPLAINED CLEARLY!)
+% ----------------------------------------------------------------------------
+\setsec{1}
+\begin{frame}[t]{Architecture Extensions: \texttt{Puro-Next} \& 25\% Loss-Guided \texttt{MTP-1}}
+  \centering
+  \includegraphics[width=0.98\textwidth,height=0.50\textheight,keepaspectratio]{fig04_puronext_mtp.pdf}
+
+  \vspace{1.8mm}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.49\textwidth}
+      \begin{cardbox}[softbg]{navy}{Block AttnRes (+0.21\,pp) \& Compact Engram (+0.49\,pp)}
+        \textbf{\texttt{AttnRes}:} Replaces fixed residual addition with learned attention weights over prior layer blocks (Triton v2.1 is 3.3$\times$ faster).\\[2pt]
+        \textbf{\texttt{Engram}:} Adds lightweight token $n$-gram lookup tables in layers 2 and 14 to offload static factual knowledge from the FFN.
+      \end{cardbox}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \begin{cardbox}[softbg]{emerald}{Shared+k2 (+0.70\,pp) \& 25\% Mix-MTP (+0.85\,pp)}
+        \textbf{\texttt{Shared+k2}:} One always-on shared expert plus two routed experts (same compute as $k{=}3$, cleaner specialization).\\[2pt]
+        \textbf{\texttt{MTP-1} \& 25\% Mix:} Training-only head predicting token $t{+}2$ (0 inference cost). Running its 152k head on 12.5\% hardest + 12.5\% random tokens cuts overhead \hlg{-49\%}, fits \hlg{31.2\,GB $<$ 32\,GB}, and beats random 6/6.
+      \end{cardbox}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ============================================================================
+% SECTION 2: DATA, EVAL & SCALING (H100)
+% ============================================================================
+
+% ----------------------------------------------------------------------------
+% SLIDE 7: PHASE-1 REGMIX
+% ----------------------------------------------------------------------------
+\setsec{2}
+\begin{frame}[t]{Phase-1 Data: 10-Domain Nemotron \texttt{RegMix-Puro15}}
+  \centering
+  \includegraphics[width=0.98\textwidth,height=0.63\textheight,keepaspectratio]{fig05_regmix_audit.pdf}
+
+  \vspace{1.8mm}
+  \begin{notebox}[cblue]
+    A regression model over 32 proxy mixtures ($R^2{=}0.82$) cuts noisy web/synthetic data in half and lifts Math and Code \hlg{2.5$\times$} (14.1\% to 34.7\%) with zero external data. It saves \hl{15\%} iso-loss tokens at 450M, gains \hlg{+0.59\,pp} at 0.6B, and keeps 439B repetition below \hlg{2.44$\times$} epochs.
+  \end{notebox}
+\end{frame}
+
+% ----------------------------------------------------------------------------
+% SLIDE 8: PHASE-2 TAIL-55% & FROZEN-ROUTER SOUP
+% ----------------------------------------------------------------------------
+\setsec{2}
+\begin{frame}[t]{Phase-2 Curriculum: \texttt{Tail-55\%} \& Frozen-Router Soup}
+  \centering
+  \includegraphics[width=0.98\textwidth,height=0.63\textheight,keepaspectratio]{fig06_phase2_pareto.pdf}
+
+  \vspace{1.8mm}
+  \begin{notebox}[navy]
+    Auditing 10\% of official Phase-2 shards shows a monotonic quality ramp (Math rises from \hl{19.9\% to 27.9\%}). Skipping the first 45\% cuts Phase-2 compute by \hl{45\%} while outperforming full 100\% Dense (\hlg{35.64\% vs 35.28\%}). Freezing router weights during checkpoint souping beats uniform averaging in both paired trials.
+  \end{notebox}
+\end{frame}
+
+% ----------------------------------------------------------------------------
+% SLIDE 9: OFFICIAL PURO-15 EVALUATION RESULTS
+% ----------------------------------------------------------------------------
+\setsec{2}
+\begin{frame}[t]{Official Puro-15 Evaluation: True-2B Breakdown (64,464 Questions)}
+  \centering
+  \includegraphics[width=0.98\textwidth,height=0.64\textheight,keepaspectratio]{fig07_puro15_eval.pdf}
+
+  \vspace{1.8mm}
+  \begin{notebox}[emerald]
+    \texttt{MoE + Tail-55\%} leads overall through reasoning and coding gains (BoolQ +8.9, ARC-Easy +3.5, HumanEval +1.2), while \texttt{Unif-65\%} better preserves arithmetic. Across scales, unannealed \texttt{Puro-Next} True-2B at 5.6B tokens (\hlg{31.26\%}) already surpasses fully annealed 2B Dense at 4.2B (30.82\%).
+  \end{notebox}
+\end{frame}
+
+% ----------------------------------------------------------------------------
+% SLIDE 10: WILL 17B RESULTS HOLD AT 1.4T? (OVERTRAINING & SCALING CHECK)
+% ----------------------------------------------------------------------------
+\setsec{2}
+\begin{frame}[t]{Will 17B Results Hold at 1.4T? Overtraining \& Scaling Check}
+  \centering
+  \includegraphics[width=0.98\textwidth,height=0.62\textheight,keepaspectratio]{fig07_scaling_law.pdf}
+
+  \vspace{1.8mm}
+  \begin{notebox}[cblue]
+    Our True-2B proxy covers only $\approx$1\% of 1.4T (7 vs 700 tokens/param). Two checks show the gain transfers to full scale: \textbf{(1)} heavy overtraining up to 220 tokens/param \hlg{widens} MoE's margin over Dense (+0.40 to +1.45\,pp), and \textbf{(2)} a scaling law fit without 2B data blind-predicts True-2B loss within \hl{0.27\%}.
+  \end{notebox}
+\end{frame}
+
+% ----------------------------------------------------------------------------
+% SLIDE 11: CROSS-NODE 32GB CO-DESIGN (H100)
+% ----------------------------------------------------------------------------
+\setsec{2}
+\begin{frame}[t]{Cross-Node 32\,GB Co-Design: \texttt{PP=4} Rebalancing ($2\text{N}\times 2\text{G}$)}
+  \centering
+  \includegraphics[width=0.98\textwidth,height=0.59\textheight,keepaspectratio]{fig08_h100_crossnode.pdf}
+
+  \vspace{1.8mm}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.49\textwidth}
+      \begin{notebox}[rust]
+        \textbf{Why single-node profiling misled:} \texttt{PP=2} looked 5.5\% faster on one NVLink node, but across two physical nodes it doubled per-GPU AllReduce traffic and ran \hlr{22.4\% slower} at \texttt{GBS=64} (+5.3\% at \texttt{GBS=256}).
+      \end{notebox}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \begin{notebox}[emerald]
+        \textbf{Rebalanced \texttt{PP=4} fits under 32\,GB:} Official \texttt{9|9|9|1} OOMs with MoE (36.8\,GB). Rebalancing to \hl{\texttt{7|8|8|5}} fits full-attention $k{=}3$ in \hlg{29.0\,GB} at \texttt{DP=1} ($\approx$26\,GB at \texttt{DP=24}), and $k{=}2$ \texttt{8|8|8|4} runs \hlg{9.5\% faster}.
+      \end{notebox}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ----------------------------------------------------------------------------
+% SLIDE 12: CONTROLLED NEGATIVE RESULTS (H100)
+% ----------------------------------------------------------------------------
+\setsec{2}
+\begin{frame}[t]{Controlled Negative Results on H100: FP8 LM Head \& 3:1 SWA}
+  \centering
+  \includegraphics[width=0.98\textwidth,height=0.58\textheight,keepaspectratio]{fig08_negative_results.pdf}
+
+  \vspace{1.8mm}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.49\textwidth}
+      \begin{cardbox}[lightrust]{rust}{TE FP8 LM Head (+4\% speed, rejected)}
+        Quantizing the 152k vocabulary head causes logit sharpening and a \hlr{5$\times$} gradient blowup after step 1,250 (\hlr{\mbox{-1.39\,pp}} on True-2B). Keeping the LM head in BF16 immediately restores stability.
+      \end{cardbox}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \begin{cardbox}[lightrust]{rust}{3:1 SWA + GQA 16:4 (+1.4\% speed, pruned)}
+        Sliding-window attention helps small proxies (\hlg{+0.30 to +0.33\,pp}) but drops \hlr{\mbox{-0.44\,pp}} on True-2B. Because rebalanced \texttt{PP=4} already fits full attention under 32\,GB, we removed SWA.
+      \end{cardbox}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ============================================================================
+% SECTION 3: REAL RTX 5090 DEPLOYMENT (2 CONCISE SLIDES)
+% ============================================================================
+
+% ----------------------------------------------------------------------------
+% SLIDE 13: REAL 16x5090 — OPT DENSE VS MoE VS PAPER & WHY BF16
+% ----------------------------------------------------------------------------
+\setsec{3}
+\begin{frame}[t]{Real 16$\times$ RTX 5090: Opt Dense vs MoE \& Why BF16}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.49\textwidth}
+      \centering
+      \includegraphics[width=\textwidth,height=0.55\textheight,keepaspectratio]{fig13_5090_loss_clean.pdf}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \centering
+      \includegraphics[width=\textwidth,height=0.55\textheight,keepaspectratio]{fig13_5090_compare.pdf}
+    \end{column}
+  \end{columns}
+
+  \vspace{1.6mm}
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.49\textwidth}
+      \begin{cardbox}[softbg]{navy}{1. Opt Dense \& MoE vs Paper Baseline}
+        On 16$\times$5090, \textbf{Opt Dense} (FA2, BF16 comm, \texttt{18|10}) sustains \hl{22.6k tok/s} (\hlg{+31\%} vs Paper, \hlg{-23.6\%} P1 GPU-h, live at 231.4B, 0 NaN). After fixing SM120 dispatch overhead, \textbf{Safe MoE v2} reaches \hlg{23.3k tok/s} (\hlg{+35\%} vs Paper, \hlg{-21.9\%} iso-loss GPU-h, 0 NaN to 78.6B).
+      \end{cardbox}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \begin{cardbox}[lightrust]{rust}{2. Why Safe BF16 LM Head Instead of FP8}
+        Quantizing the 152k LM head to FP8 boosts MoE to \hl{28.9k tok/s} (+67\% vs Paper), but logit sharpening caused live MoE v1 to \hlr{diverge at step 5,200} (+0.164 nats)—matching our H100 finding. Switching to \textbf{BF16 LM Head} removes gradient spikes immediately.
+      \end{cardbox}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+% ----------------------------------------------------------------------------
+% SLIDE 14: COMBINED 5090 SAVINGS (MEASURED SPEED + H100 DATA REDUCTION)
+% ----------------------------------------------------------------------------
+\setsec{3}
+\begin{frame}[t]{Projected RTX 5090 Compute Savings: Speed + Data Reduction}
+  \centering
+  \includegraphics[width=0.95\textwidth,height=0.69\textheight,keepaspectratio]{fig14_5090_combined.pdf}
+
+  \vspace{1.8mm}
+  \begin{notebox}[emerald]
+    Real 16$\times$5090 speed alone saves \hl{20--22\%} at full 1.40T (+5\% buffer). Combining our measured 5090 speed with H100-verified data cuts (\texttt{RegMix} -15\% P1 and \texttt{Tail-55\%} -45\% P2, totaling 901B tokens) projects \hlg{11.3k--11.6k GPU-hours (-48\% to -50\%)}, with Phase-2 scaling and final 57.81 evaluation next.
+  \end{notebox}
+\end{frame}
+
+% ----------------------------------------------------------------------------
+% SLIDE 15: SUMMARY, CONTRIBUTIONS & AI USAGE
+% ----------------------------------------------------------------------------
+\setsec{0}
+\begin{frame}[t]{Summary, Contributions \& AI Usage}
+  \begin{tcolorbox}[colback=white,colframe=navy,boxrule=0.65pt,arc=2pt,left=5pt,right=5pt,top=3pt,bottom=3pt,boxsep=0pt,
+    title={\scriptsize\bfseries Results Summary: H100 Core Study \& Real RTX 5090 Deployment},
+    coltitle=white,colbacktitle=navy,toptitle=1.8pt,bottomtitle=1.8pt]
+    \scriptsize
+    \renewcommand{\arraystretch}{1.16}
+    \setlength{\tabcolsep}{4pt}
+    \begin{tabular}{@{} >{\raggedright\arraybackslash}p{0.26\textwidth} >{\raggedright\arraybackslash}p{0.27\textwidth} >{\raggedright\arraybackslash}p{0.43\textwidth} @{}}
+      \textbf{\color{navy}Component} & \textbf{\color{navy}Speedup / Compute} & \textbf{\color{navy}Quality / Validation} \\
+      \midrule
+      \textbf{H100: \texttt{FastMoE} + \texttt{scale=2.5}} & \hl{-56\%} layer; \hl{-11--16\%} E2E & True-2B (10.5B): \hlg{35.10\% vs 34.53\%} (19/19 val) \\
+      \textbf{H100: \texttt{Puro-Next} \& 25\% Mix-MTP} & \hl{-49\%} MTP tax; 31.2\,GB & 0.6B beats random 6/6; True-2B reaches \hlg{31.26\%} \\
+      \textbf{H100: \texttt{RegMix} + \texttt{Tail-55\%}} & \hl{-15\%} P1; \hl{-45\%} P2 (\hlg{-42\%}) & True-2B: \hlg{35.64\% vs 35.28\%}; 0.27\% blind error \\
+      \textbf{H100: \texttt{PP=4} \& Negative Ablations} & \hlg{29.0\,GB} ($2\text{N}\times 2\text{G}$) & Rejected FP8 LM Head (-1.39\,pp) and 3:1 SWA (-0.44\,pp) \\
+      \textbf{5090: Opt Dense \& MoE vs Paper} & \hlg{+31\%} / \hlg{+35\%} (\hlg{-48--50\%}$^*$) & Live P1: -23.6\% / -21.9\% (BF16-LM, 0 NaN); $^*$901B cut \\
+    \end{tabular}
+  \end{tcolorbox}
+
+  \vspace{2.5mm}
+
+  \begin{columns}[T,onlytextwidth]
+    \begin{column}{0.49\textwidth}
+      \begin{cardbox}[softbg]{cblue}{Contributions}
+        \textbf{\teamnames} jointly developed the MoE kernels, data and evaluation pipeline, and 16$\times$ RTX 5090 runs. All three members are present for Q\&A.
+      \end{cardbox}
+    \end{column}
+    \begin{column}{0.49\textwidth}
+      \begin{cardbox}[softbg]{slatedark}{AI Usage}
+        AI assistants helped with boilerplate kernels, Slurm and plotting scripts, and LaTeX formatting; all experimental designs, bugfixes, cluster runs, and numbers were verified by the team.
+      \end{cardbox}
+    \end{column}
+  \end{columns}
+\end{frame}
+
+\end{document}
