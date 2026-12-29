@@ -991,17 +991,13 @@ def make_fig13_5090_loss_clean():
     dh, dl = extract_curve((31, 90, 166), 45, 45, 2850, bin_h=34.0)
     gh, gl = extract_curve((11, 138, 90), 45, 165, 945, bin_h=24.0)
     rh, rl = extract_curve((217, 86, 87), 55, 45, 360, bin_h=14.0)
-    # Exact Paper Baseline GPU-hours = Opt Dense GPU-hours * (22622 / 17281)
-    ph = dh * (22622.0 / 17281.0)
-    p_keep = ph <= 2900.0
-    ph, pl = ph[p_keep], dl[p_keep]
 
     fig, ax = plt.subplots(figsize=(5.6, 4.25))
 
-    ax.plot(ph, pl, color=SLATE, ls="--", lw=1.9, label="Paper Baseline", zorder=2)
-    ax.plot(dh, dl, color=TEAL, lw=2.2, label="Opt Dense (231B)", zorder=3)
-    ax.plot(gh, gl, color=GREEN, lw=2.5, label="Safe MoE v2 (79B)", zorder=4)
-    ax.plot(rh, rl, color=RED, lw=2.1, ls="-", label="MoE v1 (FP8)", zorder=5)
+    # Plot ONLY real measured 16x5090 runs (no artificially stretched Paper curve!)
+    ax.plot(dh, dl, color=TEAL, lw=2.3, label="Opt Dense (BF16-LM, 231B)", zorder=3)
+    ax.plot(gh, gl, color=GREEN, lw=2.5, label="Safe MoE v2 (BF16-LM, 79B)", zorder=4)
+    ax.plot(rh, rl, color=RED, lw=2.1, ls="-", label="MoE v1 (FP8-LM)", zorder=5)
     ax.scatter([rh[-1]], [rl[-1]], color=RED, marker="x", s=55, lw=2.0, zorder=6)
 
     ax.annotate(
@@ -1011,13 +1007,13 @@ def make_fig13_5090_loss_clean():
         arrowprops=dict(arrowstyle="->", color=RED, lw=1.9, connectionstyle="arc3,rad=0.18"),
     )
 
-    ax.legend(loc="upper right", frameon=False, ncol=1, fontsize=9.8, handlelength=1.5, labelspacing=0.4)
+    ax.legend(loc="upper right", frameon=False, ncol=1, fontsize=9.6, handlelength=1.5, labelspacing=0.45)
     ax.set_xlim(0, 2950)
     ax.set_ylim(2.05, 3.04)
     ax.set_xticks([0, 1000, 2000])
     ax.set_xticklabels(["0", "1,000", "2,000"])
     ax.set_yticks([2.2, 2.4, 2.6, 2.8, 3.0])
-    ax.set_xlabel("RTX 5090 GPU-Hours")
+    ax.set_xlabel("RTX 5090 GPU-Hours (Same 16×5090 Cluster)")
     ax.set_ylabel("Validation Loss (nats)")
     ax.set_title("Live 16×5090 Validation Loss", pad=10)
     style_line(ax)
@@ -1026,7 +1022,8 @@ def make_fig13_5090_loss_clean():
 
 
 # ---------------------------------------------------------------------------
-# FIG 13 (Slide 13 right panel): 16x5090 Opt Dense vs MoE vs Paper (Fig 3!)
+# FIG 13 (Slide 13 right panel): 16x5090 Opt Dense vs MoE vs Paper P1 (Fig 3!)
+# Apples-to-apples % deltas computed against Paper P1 (20.31k, 24G)!
 # ---------------------------------------------------------------------------
 def make_fig13_5090_compare():
     fig, ax = plt.subplots(figsize=(5.6, 4.25))
@@ -1034,52 +1031,54 @@ def make_fig13_5090_compare():
     l1 = [
         "Paper Avg (24–96G)",
         "Paper P1 (24G)",
-        "Opt Dense (BF16-LM)",
-        "Safe MoE v2 (BF16-LM)",
-        "MoE v1 (FP8-LM, div.)",
+        "Opt Dense (16G BF16)",
+        "Safe MoE v2 (16G BF16)",
+        "MoE v1 (16G FP8, div.)",
     ]
     v1 = [17.28, 20.31, 22.64, 23.34, 28.85]
-    t1 = ["17.3k", "20.3k", "22.6k (+31%)", "23.3k (+35%)", "28.9k (+67%)"]
+    t1 = ["17.3k", "20.3k (P1)", "22.6k (+11.5%)", "23.3k (+14.9%)", "28.9k (+42%)"]
     cols = [SLATE, SLATE, TEAL, GREEN, RED]
     y1 = np.arange(len(l1))
     ax.barh(y1, v1, height=0.52, color=cols, zorder=3)
     ax.invert_yaxis()
     for i, (v, t) in enumerate(zip(v1, t1)):
-        ax.text(v - 0.45, i, t, va="center", ha="right", color="white", fontsize=10.2, fontweight="bold")
+        ax.text(v - 0.45, i, t, va="center", ha="right", color="white", fontsize=10.0, fontweight="bold")
     ax.set_yticks(y1)
-    ax.set_yticklabels(l1, fontsize=10.4)
+    ax.set_yticklabels(l1, fontsize=10.2)
     ax.set_ylim(4.65, -0.55)
     ax.set_xlim(0, 31.0)
     ax.set_xticks([0, 10, 20, 30])
     ax.set_xticklabels(["0", "10k", "20k", "30k"])
-    ax.set_xlabel("Throughput (tok/s/GPU)")
-    ax.set_title("16×5090 Throughput vs Paper", pad=10)
+    ax.set_xlabel("Throughput (tok/s/GPU; % vs Paper P1)")
+    ax.set_title("16×5090 Throughput vs Paper P1", pad=10)
     style_hbar(ax)
 
     save_fig(fig, "fig13_5090_compare")
 
 
 # ---------------------------------------------------------------------------
-# FIG 14 (Slide 14): Combined 5090 Savings (Measured Speed + H100 Data Cut)
+# FIG 14 (Slide 14): Combined 5090 Savings (Consistent with Slide 8!)
+# Only MoE + Unif-65% (35.57%) and MoE + Tail-55% (35.64%) beat Dense 100%!
 # ---------------------------------------------------------------------------
 def make_fig14_5090_combined():
     fig, ax = plt.subplots(figsize=(10.4, 3.95))
 
-    # Exact math:
-    # Paper 1.40T = 22.51k H
-    # Measured 16x5090 + 5% buffer at 1.40T: Opt Dense = 18.04k H (-20%), Safe MoE v2 = 17.50k H (-22%)
-    # With H100-verified RegMix (-15% P1: 373B) + Tail-55% (-45% P2: 528B) = 901B (0.6441x tokens):
-    # Opt Dense + Data = 11.62k H (-48%), Safe MoE v2 + Data = 11.27k H (-50%)
+    # Exact math (assumes 16G per-GPU throughput holds in P2, +5% buffer):
+    # Paper 1.40T = 22.51k H (24G P1 + 96G P2)
+    # 16x5090 + 5% buf at 1.40T: Opt Dense = 18.04k H (-20%), Safe MoE v2 = 17.50k H (-22%)
+    # H100-verified MoE winners (Slide 8):
+    #   RegMix (-15% P1: 373B) + Unif-65% (-35% P2: 624B) = 997B -> 12.48k H (-45%)
+    #   RegMix (-15% P1: 373B) + Tail-55% (-45% P2: 528B) = 901B -> 11.27k H (-50%)
     labels = [
         "Paper Baseline (1.40T)",
-        "Opt Dense Only (1.40T)",
-        "Safe MoE v2 Only (1.40T)",
-        "Opt Dense + RegMix & Tail-55%*",
+        "Opt Dense Only (1.40T*)",
+        "Safe MoE v2 Only (1.40T*)",
+        "Safe MoE v2 + RegMix & Unif-65%*",
         "Safe MoE v2 + RegMix & Tail-55%*",
     ]
-    vals = [22.51, 18.04, 17.50, 11.62, 11.27]
+    vals = [22.51, 18.04, 17.50, 12.48, 11.27]
     cols = [SLATE, TEAL, TEAL, GREEN, GREEN]
-    tags = ["22.5k", "18.0k (-20%)", "17.5k (-22%)", "11.6k (-48%)", "11.3k (-50%)"]
+    tags = ["22.5k", "18.0k (-20%)", "17.5k (-22%)", "12.5k (-45%)", "11.3k (-50%)"]
 
     y = np.arange(len(labels))
     ax.barh(y, vals, height=0.50, color=cols, zorder=3)
@@ -1093,27 +1092,27 @@ def make_fig14_5090_combined():
             color=RED, fontsize=10.8, fontweight="bold")
 
     ax.annotate(
-        "~50% projected\ncompute savings*",
-        xy=(11.55, 4.0), xytext=(19.8, 3.30),
-        ha="center", va="center", fontsize=11.0, fontweight="bold", color=GREEN,
-        arrowprops=dict(arrowstyle="->", color=GREEN, lw=2.2, connectionstyle="arc3,rad=-0.16"),
+        "H100-verified MoE\nwinners (35.57–35.64%)",
+        xy=(12.65, 3.35), xytext=(20.4, 3.25),
+        ha="center", va="center", fontsize=10.4, fontweight="bold", color=GREEN,
+        arrowprops=dict(arrowstyle="->", color=GREEN, lw=2.2, connectionstyle="arc3,rad=-0.12"),
     )
 
     handles = [
         Patch(facecolor=SLATE, label="Paper Baseline"),
-        Patch(facecolor=TEAL, label="Measured 16×5090 Speed (+5% buf)"),
-        Patch(facecolor=GREEN, label="+ H100 Data Cut (901B, *full eval next)"),
+        Patch(facecolor=TEAL, label="16×5090 Speed (+5% buf)"),
+        Patch(facecolor=GREEN, label="+ H100 MoE Data Cut (*assumes P2 scaling)"),
     ]
     ax.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.48, 1.03),
               frameon=False, ncol=3, handlelength=1.1, handleheight=1.1)
 
     ax.set_yticks(y)
-    ax.set_yticklabels(labels, fontsize=11.2)
+    ax.set_yticklabels(labels, fontsize=11.0)
     ax.set_ylim(4.72, -0.52)
-    ax.set_xlim(0, 25.2)
+    ax.set_xlim(0, 25.4)
     ax.set_xticks([0, 5, 10, 15, 20, 25])
     ax.set_xticklabels(["0", "5k", "10k", "15k", "20k", "25k"])
-    ax.set_xlabel("RTX 5090 GPU-Hours", labelpad=8)
+    ax.set_xlabel("RTX 5090 GPU-Hours (*16G rate extrapolated; multi-node P2 eval next)", labelpad=8)
     style_hbar(ax)
 
     save_fig(fig, "fig14_5090_combined")

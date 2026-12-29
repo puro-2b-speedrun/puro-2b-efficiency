@@ -109,9 +109,9 @@
 
 \newtcolorbox{notebox}[1][navy]{
   colback=softbg, colframe=#1, boxrule=0pt, leftrule=2.4pt,
-  arc=1.5pt, left=6pt, right=6pt, top=3pt, bottom=3pt,
+  arc=1.5pt, left=6pt, right=6pt, top=2.8pt, bottom=2.8pt,
   boxsep=0pt, before skip=1pt, after skip=0pt,
-  fontupper=\scriptsize\color{ink}
+  fontupper=\footnotesize\color{ink}
 }
 
 \newtcolorbox{cardbox}[3][softbg]{
@@ -218,11 +218,11 @@
 \setsec{0}
 \begin{frame}[t]{Our Approach: Cumulative Compute Reduction on H100}
   \centering
-  \includegraphics[width=0.96\textwidth,height=0.71\textheight,keepaspectratio]{fig00_all_speedups.pdf}
+  \includegraphics[width=0.96\textwidth,height=0.68\textheight,keepaspectratio]{fig00_all_speedups.pdf}
 
-  \vspace{1.8mm}
+  \vspace{1.6mm}
   \begin{notebox}[navy]
-    Each lever attacks one bottleneck and stacks cleanly: \texttt{FastGroupedMoE} ($k{=}3$) accelerates both phases (\hl{-10.6\%}), \texttt{RegMix-Puro15} trims Phase 1 (\hl{-15\%}), and \texttt{Tail-55\%} trims Phase 2 (\hl{-45\%}), cutting combined H100 compute by \hlg{42\%} (46\% with $k{=}2$).
+    Each lever stacks cleanly: \texttt{FastGroupedMoE} ($k{=}3$) accelerates both phases (\hl{-10.6\%}), \texttt{RegMix} trims Phase 1 (\hl{-15\%}), and \texttt{Tail-55\%} trims Phase 2 (\hl{-45\%}), cutting H100 compute by \hlg{42\%} (46\% with $k{=}2$).
   \end{notebox}
 \end{frame}
 
@@ -276,10 +276,10 @@
 
     \begin{column}{0.51\textwidth}
       \centering
-      \includegraphics[width=\textwidth,height=0.58\textheight,keepaspectratio]{fig02_h100_moe_kernel.pdf}
-      \vspace{1.8mm}
+      \includegraphics[width=\textwidth,height=0.55\textheight,keepaspectratio]{fig02_h100_moe_kernel.pdf}
+      \vspace{1.5mm}
       \begin{notebox}[cblue]
-        Stock \texttt{TEGroupedMLP} loops over experts in Python (2.23$\times$ slower than Dense). Packing all experts into one \texttt{\_grouped\_mm} cuts layer latency by \hl{56\%}, giving \hl{10.6\%} ($k{=}3$) to \hl{16.0\%} ($k{=}2$) end-to-end H100 speedups.
+        Stock \texttt{TEGroupedMLP} runs Python loops (2.23$\times$ slower). One \texttt{\_grouped\_mm} cuts layer latency \hl{56\%} $\to$ \hl{10.6--16.0\%} H100 E2E speedup.
       \end{notebox}
     \end{column}
   \end{columns}
@@ -291,16 +291,16 @@
 \setsec{1}
 \begin{frame}[t]{Restoring Expert Signal Scale Under \texttt{MuonHyperball}}
   \begin{notebox}[cblue]
-    Splitting a dense FFN into 16 smaller experts shrinks the MoE output magnitude by 4$\times$. Because \texttt{MuonHyperball} pins every expert's weight norm on a fixed sphere, weights cannot grow back on their own—multiplying router weights by \hl{\texttt{scale=2.5}} restores the signal scale at zero extra compute.
+    Splitting a dense FFN into 16 small experts shrinks output magnitude 4$\times$; fixed-sphere \texttt{MuonH} prevents weights from growing back. Scaling router outputs by \hl{2.5} restores the signal at zero extra compute.
   \end{notebox}
 
-  \vspace{1.8mm}
+  \vspace{1.4mm}
   \centering
-  \includegraphics[width=0.97\textwidth,height=0.55\textheight,keepaspectratio]{fig03_variance_and_true2b.pdf}
+  \includegraphics[width=0.97\textwidth,height=0.53\textheight,keepaspectratio]{fig03_variance_and_true2b.pdf}
 
-  \vspace{1.5mm}
+  \vspace{1.4mm}
   \begin{notebox}[navy]
-    On 0.35B, \texttt{scale=2.5} removes \hl{80.7\%} of the early loss gap to Dense. Transferred directly to True-2B (10.5B tokens), $k{=}3$ wins all 19 validation checkpoints and beats Dense by \hlg{+0.56\,pp} (\hlg{35.10\% vs 34.53\%}; HumanEval +5.49\,pp).
+    On 0.35B, \texttt{scale=2.5} removes \hl{80.7\%} of the early gap. On True-2B (10.5B tokens), $k{=}3$ wins all 19 validation checkpoints and beats Dense by \hlg{+0.56\,pp} (\hlg{35.10\% vs 34.53\%}; HumanEval +5.49\,pp).
   \end{notebox}
 \end{frame}
 
@@ -339,11 +339,11 @@
 \setsec{2}
 \begin{frame}[t]{Phase-1 Data: 10-Domain Nemotron \texttt{RegMix-Puro15}}
   \centering
-  \includegraphics[width=0.98\textwidth,height=0.63\textheight,keepaspectratio]{fig05_regmix_audit.pdf}
+  \includegraphics[width=0.98\textwidth,height=0.61\textheight,keepaspectratio]{fig05_regmix_audit.pdf}
 
-  \vspace{1.8mm}
+  \vspace{1.6mm}
   \begin{notebox}[cblue]
-    A regression model over 32 proxy mixtures ($R^2{=}0.82$) cuts noisy web/synthetic data in half and lifts Math and Code \hlg{2.5$\times$} (14.1\% to 34.7\%) with zero external data. It saves \hl{15\%} iso-loss tokens at 450M, gains \hlg{+0.59\,pp} at 0.6B, and keeps 439B repetition below \hlg{2.44$\times$} epochs.
+    32 proxy mixtures ($R^2{=}0.82$) halve noisy web/synth data and lift Math+Code \hlg{2.5$\times$} (14.1\% to 34.7\%) with zero external data: \hl{-15\%} iso-loss tokens at 450M, \hlg{+0.59\,pp} at 0.6B, and 439B epochs \hlg{$\le$2.44$\times$}.
   \end{notebox}
 \end{frame}
 
@@ -353,11 +353,11 @@
 \setsec{2}
 \begin{frame}[t]{Phase-2 Curriculum: \texttt{Tail-55\%} \& Frozen-Router Soup}
   \centering
-  \includegraphics[width=0.98\textwidth,height=0.63\textheight,keepaspectratio]{fig06_phase2_pareto.pdf}
+  \includegraphics[width=0.98\textwidth,height=0.61\textheight,keepaspectratio]{fig06_phase2_pareto.pdf}
 
-  \vspace{1.8mm}
+  \vspace{1.6mm}
   \begin{notebox}[navy]
-    Auditing 10\% of official Phase-2 shards shows a monotonic quality ramp (Math rises from \hl{19.9\% to 27.9\%}). Skipping the first 45\% cuts Phase-2 compute by \hl{45\%} while outperforming full 100\% Dense (\hlg{35.64\% vs 35.28\%}). Freezing router weights during checkpoint souping beats uniform averaging in both paired trials.
+    Phase-2 Math ramps monotonically (\hl{19.9\% to 27.9\%}). Skipping the first 45\% cuts Phase-2 compute \hl{45\%} while MoE beats 100\% Dense (\hlg{35.64\% vs 35.28\%}); freezing router weights during souping wins 2/2.
   \end{notebox}
 \end{frame}
 
@@ -367,11 +367,11 @@
 \setsec{2}
 \begin{frame}[t]{Official Puro-15 Evaluation: True-2B Breakdown (64,464 Questions)}
   \centering
-  \includegraphics[width=0.98\textwidth,height=0.64\textheight,keepaspectratio]{fig07_puro15_eval.pdf}
+  \includegraphics[width=0.98\textwidth,height=0.61\textheight,keepaspectratio]{fig07_puro15_eval.pdf}
 
-  \vspace{1.8mm}
+  \vspace{1.6mm}
   \begin{notebox}[emerald]
-    \texttt{MoE + Tail-55\%} leads overall through reasoning and coding gains (BoolQ +8.9, ARC-Easy +3.5, HumanEval +1.2), while \texttt{Unif-65\%} better preserves arithmetic. Across scales, unannealed \texttt{Puro-Next} True-2B at 5.6B tokens (\hlg{31.26\%}) already surpasses fully annealed 2B Dense at 4.2B (30.82\%).
+    \texttt{MoE + Tail-55\%} leads via reasoning and coding (BoolQ +8.9, ARC-Easy +3.5, HumanEval +1.2), while \texttt{Unif-65\%} preserves arithmetic. Unannealed \texttt{Puro-Next} 2B at 5.6B (\hlg{31.26\%}) already beats annealed Dense at 4.2B (30.82\%).
   \end{notebox}
 \end{frame}
 
@@ -381,11 +381,11 @@
 \setsec{2}
 \begin{frame}[t]{Will 17B Results Hold at 1.4T? Overtraining \& Scaling Check}
   \centering
-  \includegraphics[width=0.98\textwidth,height=0.62\textheight,keepaspectratio]{fig07_scaling_law.pdf}
+  \includegraphics[width=0.98\textwidth,height=0.60\textheight,keepaspectratio]{fig07_scaling_law.pdf}
 
-  \vspace{1.8mm}
+  \vspace{1.6mm}
   \begin{notebox}[cblue]
-    Our True-2B proxy covers only $\approx$1\% of 1.4T (7 vs 700 tokens/param). Two checks show the gain transfers to full scale: \textbf{(1)} heavy overtraining up to 220 tokens/param \hlg{widens} MoE's margin over Dense (+0.40 to +1.45\,pp), and \textbf{(2)} a scaling law fit without 2B data blind-predicts True-2B loss within \hl{0.27\%}.
+    True-2B proxies cover $\approx$1\% of 1.4T (7 vs 700 TPP). Two checks confirm transfer: \textbf{(1)} heavy overtraining to 220 TPP \hlg{widens} MoE's margin (+0.40 to +1.45\,pp), and \textbf{(2)} a law fit without 2B predicts True-2B loss within \hl{0.27\%}.
   \end{notebox}
 \end{frame}
 
@@ -395,18 +395,18 @@
 \setsec{2}
 \begin{frame}[t]{Cross-Node 32\,GB Co-Design: \texttt{PP=4} Rebalancing ($2\text{N}\times 2\text{G}$)}
   \centering
-  \includegraphics[width=0.98\textwidth,height=0.59\textheight,keepaspectratio]{fig08_h100_crossnode.pdf}
+  \includegraphics[width=0.98\textwidth,height=0.56\textheight,keepaspectratio]{fig08_h100_crossnode.pdf}
 
-  \vspace{1.8mm}
+  \vspace{1.6mm}
   \begin{columns}[T,onlytextwidth]
     \begin{column}{0.49\textwidth}
       \begin{notebox}[rust]
-        \textbf{Why single-node profiling misled:} \texttt{PP=2} looked 5.5\% faster on one NVLink node, but across two physical nodes it doubled per-GPU AllReduce traffic and ran \hlr{22.4\% slower} at \texttt{GBS=64} (+5.3\% at \texttt{GBS=256}).
+        \textbf{Single-node illusion:} \texttt{PP=2} looked 5.5\% faster on 1 NVLink node, but across 2 nodes ($2\text{N}\times 2\text{G}$) ran \hlr{22.4\% slower} at \texttt{GBS=64} (+5.3\% at \texttt{GBS=256}).
       \end{notebox}
     \end{column}
     \begin{column}{0.49\textwidth}
       \begin{notebox}[emerald]
-        \textbf{Rebalanced \texttt{PP=4} fits under 32\,GB:} Official \texttt{9|9|9|1} OOMs with MoE (36.8\,GB). Rebalancing to \hl{\texttt{7|8|8|5}} fits full-attention $k{=}3$ in \hlg{29.0\,GB} at \texttt{DP=1} ($\approx$26\,GB at \texttt{DP=24}), and $k{=}2$ \texttt{8|8|8|4} runs \hlg{9.5\% faster}.
+        \textbf{Rebalanced \texttt{PP=4}:} \hl{\texttt{7|8|8|5}} fits full-attention $k{=}3$ in \hlg{29.0\,GB} at \texttt{DP=1} ($\approx$26\,GB at \texttt{DP=24}); $k{=}2$ \texttt{8|8|8|4} runs \hlg{9.5\% faster} than Dense.
       \end{notebox}
     \end{column}
   \end{columns}
@@ -447,40 +447,40 @@
   \begin{columns}[T,onlytextwidth]
     \begin{column}{0.49\textwidth}
       \centering
-      \includegraphics[width=\textwidth,height=0.55\textheight,keepaspectratio]{fig13_5090_loss_clean.pdf}
+      \includegraphics[width=\textwidth,height=0.54\textheight,keepaspectratio]{fig13_5090_loss_clean.pdf}
     \end{column}
     \begin{column}{0.49\textwidth}
       \centering
-      \includegraphics[width=\textwidth,height=0.55\textheight,keepaspectratio]{fig13_5090_compare.pdf}
+      \includegraphics[width=\textwidth,height=0.54\textheight,keepaspectratio]{fig13_5090_compare.pdf}
     \end{column}
   \end{columns}
 
-  \vspace{1.6mm}
+  \vspace{1.4mm}
   \begin{columns}[T,onlytextwidth]
     \begin{column}{0.49\textwidth}
-      \begin{cardbox}[softbg]{navy}{1. Opt Dense \& MoE vs Paper Baseline}
-        On 16$\times$5090, \textbf{Opt Dense} (FA2, BF16 comm, \texttt{18|10}) sustains \hl{22.6k tok/s} (\hlg{+31\%} vs Paper, \hlg{-23.6\%} P1 GPU-h, live at 231.4B, 0 NaN). After fixing SM120 dispatch overhead, \textbf{Safe MoE v2} reaches \hlg{23.3k tok/s} (\hlg{+35\%} vs Paper, \hlg{-21.9\%} iso-loss GPU-h, 0 NaN to 78.6B).
+      \begin{cardbox}[softbg]{navy}{1. Opt Dense \& MoE vs Paper P1 (20.3k, 24G)}
+        Keeping official P1 \texttt{18|10} + 3L recompute, FA2 leak fix, and BF16 AllReduce, \textbf{Opt Dense} runs at \hl{22.6k tok/s} (\hlg{+11.5\%} vs Paper P1 / +31\% vs 24--96G avg; live at \hl{266.8B} Dec 28, 0 NaN). Fixing SM120 dispatch, \textbf{Safe MoE v2} reaches \hlg{23.3k} (\hlg{+14.9\%} vs P1; 0 NaN to 78.6B, 16G vs 24G).
       \end{cardbox}
     \end{column}
     \begin{column}{0.49\textwidth}
       \begin{cardbox}[lightrust]{rust}{2. Why Safe BF16 LM Head Instead of FP8}
-        Quantizing the 152k LM head to FP8 boosts MoE to \hl{28.9k tok/s} (+67\% vs Paper), but logit sharpening caused live MoE v1 to \hlr{diverge at step 5,200} (+0.164 nats)—matching our H100 finding. Switching to \textbf{BF16 LM Head} removes gradient spikes immediately.
+        Quantizing the 152k LM head to FP8 boosts MoE to \hl{28.9k tok/s} (+42\% vs Paper P1), but logit sharpening caused live MoE v1 to \hlr{diverge at step 5,200} (+0.164 nats)—matching our H100 finding. Switching to \textbf{BF16 LM Head} removes gradient spikes immediately.
       \end{cardbox}
     \end{column}
   \end{columns}
 \end{frame}
 
 % ----------------------------------------------------------------------------
-% SLIDE 14: COMBINED 5090 SAVINGS (MEASURED SPEED + H100 DATA REDUCTION)
+% SLIDE 14: COMBINED 5090 SAVINGS (CONSISTENT WITH SLIDE 8!)
 % ----------------------------------------------------------------------------
 \setsec{3}
 \begin{frame}[t]{Projected RTX 5090 Compute Savings: Speed + Data Reduction}
   \centering
-  \includegraphics[width=0.95\textwidth,height=0.69\textheight,keepaspectratio]{fig14_5090_combined.pdf}
+  \includegraphics[width=0.95\textwidth,height=0.66\textheight,keepaspectratio]{fig14_5090_combined.pdf}
 
-  \vspace{1.8mm}
+  \vspace{1.6mm}
   \begin{notebox}[emerald]
-    Real 16$\times$5090 speed alone saves \hl{20--22\%} at full 1.40T (+5\% buffer). Combining our measured 5090 speed with H100-verified data cuts (\texttt{RegMix} -15\% P1 and \texttt{Tail-55\%} -45\% P2, totaling 901B tokens) projects \hlg{11.3k--11.6k GPU-hours (-48\% to -50\%)}, with Phase-2 scaling and final 57.81 evaluation next.
+    16$\times$5090 speed alone saves \hl{20--22\%} at 1.40T (+5\% buf). Pairing \textbf{Safe MoE v2} with H100-verified MoE winners (\texttt{RegMix} + \texttt{Unif-65\%} / \texttt{Tail-55\%}; Dense needs milder P2 cuts) projects \hlg{11.3k--12.5k GPU-h (-45\% to -50\%)}, assuming 16G rate holds under multi-node P2 scaling (validation next).
   \end{notebox}
 \end{frame}
 
@@ -502,7 +502,7 @@
       \textbf{H100: \texttt{Puro-Next} \& 25\% Mix-MTP} & \hl{-49\%} MTP tax; 31.2\,GB & 0.6B beats random 6/6; True-2B reaches \hlg{31.26\%} \\
       \textbf{H100: \texttt{RegMix} + \texttt{Tail-55\%}} & \hl{-15\%} P1; \hl{-45\%} P2 (\hlg{-42\%}) & True-2B: \hlg{35.64\% vs 35.28\%}; 0.27\% blind error \\
       \textbf{H100: \texttt{PP=4} \& Negative Ablations} & \hlg{29.0\,GB} ($2\text{N}\times 2\text{G}$) & Rejected FP8 LM Head (-1.39\,pp) and 3:1 SWA (-0.44\,pp) \\
-      \textbf{5090: Opt Dense \& MoE vs Paper} & \hlg{+31\%} / \hlg{+35\%} (\hlg{-48--50\%}$^*$) & Live P1: -23.6\% / -21.9\% (BF16-LM, 0 NaN); $^*$901B cut \\
+      \textbf{5090: Opt Dense \& MoE vs Paper} & \hlg{+11.5\%} / \hlg{+14.9\%} vs P1 & Live 267B Dense \& 79B MoE (BF16-LM, 0 NaN); MoE+data \hlg{-45--50\%}$^*$ \\
     \end{tabular}
   \end{tcolorbox}
 
