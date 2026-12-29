@@ -290,12 +290,12 @@
 \setsec{1}
 \begin{frame}[t]{Restoring Expert Signal Scale Under \texttt{MuonHyperball}}
   \begin{notebox}[cblue]
-    Splitting a dense FFN into 16 small experts shrinks output magnitude 4$\times$; fixed-sphere \texttt{MuonH} prevents weights from growing back. Scaling router outputs by \hl{2.5} restores the signal at zero extra compute.
+    Splitting a dense FFN into 16 smaller experts shrinks output magnitude 4$\times$, and fixed-sphere \texttt{MuonH} stops weights from growing back. Multiplying the normalized router weights by a constant factor (\hl{\texttt{scale=2.5}}, as in DeepSeek-V3) amplifies each expert's output and restores signal strength at zero extra compute.
   \end{notebox}
 
-  \vspace{1.4mm}
+  \vspace{1.2mm}
   \centering
-  \includegraphics[width=0.97\textwidth,height=0.53\textheight,keepaspectratio]{fig03_variance_and_true2b.pdf}
+  \includegraphics[width=0.97\textwidth,height=0.51\textheight,keepaspectratio]{fig03_variance_and_true2b.pdf}
 
   \vspace{1.4mm}
   \begin{notebox}[navy]
@@ -342,7 +342,7 @@
 
   \vspace{1.6mm}
   \begin{notebox}[cblue]
-    32 proxy mixtures ($R^2{=}0.82$) halve noisy web/synth data and lift Math+Code \hlg{2.5$\times$} (14.1\% to 34.7\%) with zero external data: \hl{-15\%} iso-loss tokens at 450M, \hlg{+0.59\,pp} at 0.6B, and 439B epochs \hlg{$\le$2.44$\times$}.
+    \textbf{Ours (\texttt{RegMix-Puro15})}, fit on 32 proxy mixtures ($R^2{=}0.82$), halves noisy web/synth data and lifts Math+Code \hlg{2.5$\times$} (14.1\% to 34.7\%) with zero external data: \hl{-15\%} iso-loss tokens at 450M, \hlg{+0.59\,pp} at 0.6B, and 439B epochs \hlg{$\le$2.44$\times$}.
   \end{notebox}
 \end{frame}
 

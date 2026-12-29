@@ -353,8 +353,8 @@ def make_fig05():
     opt = [24.9, 34.7, 22.8, 15.6, 2.0]
     y = np.arange(len(doms))
     h = 0.34
-    ax1.barh(y - h / 2, nat, height=h, color=TEAL, label="Natural", zorder=3)
-    ax1.barh(y + h / 2, opt, height=h, color=GREEN, label="RegMix-Puro15", zorder=3)
+    ax1.barh(y - h / 2, nat, height=h, color=TEAL, label="Baseline (Natural)", zorder=3)
+    ax1.barh(y + h / 2, opt, height=h, color=GREEN, label="Ours (RegMix-Puro15)", zorder=3)
     ax1.invert_yaxis()
     for i, (n, o) in enumerate(zip(nat, opt)):
         bar_val(ax1, n, i - h / 2, f"{n:.0f}%", 14.0, TEAL, 9.8)
