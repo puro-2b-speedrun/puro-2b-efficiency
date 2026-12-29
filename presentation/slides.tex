@@ -146,17 +146,14 @@
     {LLMs from Scratch (Fall 2026) $\cdot$ Speedrun Track $\cdot$ Topic 1};
 
   \node[anchor=west,text=white,font=\LARGE\bfseries,align=left,text width=98mm]
-    at ($(current page.north west)+(7mm,-22.5mm)$)
+    at ($(current page.north west)+(7mm,-25.0mm)$)
     {Improving the Compute\\Efficiency of Puro-2B};
-  \node[anchor=west,text=white!90!sky,font=\small,align=left,text width=98mm]
-    at ($(current page.north west)+(7mm,-35.6mm)$)
-    {Single-Kernel MoE, Data Curriculum,\\and 32\,GB Multi-Node Co-Design};
 
   \node[anchor=west,text=white,font=\small\bfseries]
-    at ($(current page.north west)+(7mm,-43.4mm)$)
+    at ($(current page.north west)+(7mm,-41.0mm)$)
     {\teamnames};
   \node[anchor=west,text=white!80!sky,font=\scriptsize]
-    at ($(current page.north west)+(7mm,-47.6mm)$)
+    at ($(current page.north west)+(7mm,-45.5mm)$)
     {\teamaffil};
 \end{tikzpicture}
 
@@ -388,58 +385,12 @@
   \end{notebox}
 \end{frame}
 
-% ----------------------------------------------------------------------------
-% SLIDE 11: CROSS-NODE 32GB CO-DESIGN (H100)
-% ----------------------------------------------------------------------------
-\setsec{2}
-\begin{frame}[t]{Cross-Node 32\,GB Co-Design: \texttt{PP=4} Rebalancing ($2\text{N}\times 2\text{G}$)}
-  \centering
-  \includegraphics[width=0.98\textwidth,height=0.56\textheight,keepaspectratio]{fig08_h100_crossnode.pdf}
-
-  \vspace{1.6mm}
-  \begin{columns}[T,onlytextwidth]
-    \begin{column}{0.49\textwidth}
-      \begin{notebox}[rust]
-        \textbf{Single-node illusion:} \texttt{PP=2} looked 5.5\% faster on 1 NVLink node, but across 2 nodes ($2\text{N}\times 2\text{G}$) ran \hlr{22.4\% slower} at \texttt{GBS=64} (+5.3\% at \texttt{GBS=256}).
-      \end{notebox}
-    \end{column}
-    \begin{column}{0.49\textwidth}
-      \begin{notebox}[emerald]
-        \textbf{Rebalanced \texttt{PP=4}:} \hl{\texttt{7|8|8|5}} fits full-attention $k{=}3$ in \hlg{29.0\,GB} at \texttt{DP=1} ($\approx$26\,GB at \texttt{DP=24}); $k{=}2$ \texttt{8|8|8|4} runs \hlg{9.5\% faster} than Dense.
-      \end{notebox}
-    \end{column}
-  \end{columns}
-\end{frame}
-
-% ----------------------------------------------------------------------------
-% SLIDE 12: CONTROLLED NEGATIVE RESULTS (H100)
-% ----------------------------------------------------------------------------
-\setsec{2}
-\begin{frame}[t]{Controlled Negative Results on H100: FP8 LM Head \& 3:1 SWA}
-  \centering
-  \includegraphics[width=0.98\textwidth,height=0.58\textheight,keepaspectratio]{fig08_negative_results.pdf}
-
-  \vspace{1.8mm}
-  \begin{columns}[T,onlytextwidth]
-    \begin{column}{0.49\textwidth}
-      \begin{cardbox}[lightrust]{rust}{TE FP8 LM Head (+4\% speed, rejected)}
-        Quantizing the 152k vocabulary head causes logit sharpening and a \hlr{5$\times$} gradient blowup after step 1,250 (\hlr{\mbox{-1.39\,pp}} on True-2B). Keeping the LM head in BF16 immediately restores stability.
-      \end{cardbox}
-    \end{column}
-    \begin{column}{0.49\textwidth}
-      \begin{cardbox}[lightrust]{rust}{3:1 SWA + GQA 16:4 (+1.4\% speed, pruned)}
-        Sliding-window attention helps small proxies (\hlg{+0.30 to +0.33\,pp}) but drops \hlr{\mbox{-0.44\,pp}} on True-2B. Because rebalanced \texttt{PP=4} already fits full attention under 32\,GB, we removed SWA.
-      \end{cardbox}
-    \end{column}
-  \end{columns}
-\end{frame}
-
 % ============================================================================
 % SECTION 3: REAL RTX 5090 DEPLOYMENT (2 CONCISE SLIDES)
 % ============================================================================
 
 % ----------------------------------------------------------------------------
-% SLIDE 13: REAL 16x5090 — OPT DENSE VS MoE VS PAPER & WHY BF16
+% SLIDE 11: REAL 16x5090 — OPT DENSE VS MoE VS PAPER & WHY BF16
 % ----------------------------------------------------------------------------
 \setsec{3}
 \begin{frame}[t]{Real 16$\times$ RTX 5090: Opt Dense vs MoE \& Why BF16}
@@ -500,7 +451,6 @@
       \textbf{H100: \texttt{FastMoE} + \texttt{scale=2.5}} & \hl{-56\%} layer; \hl{-11--16\%} E2E & True-2B (10.5B): \hlg{35.10\% vs 34.53\%} (19/19 val) \\
       \textbf{H100: \texttt{Puro-Next} \& 25\% Mix-MTP} & \hl{-49\%} MTP tax; 31.2\,GB & 0.6B beats random 6/6; True-2B reaches \hlg{31.26\%} \\
       \textbf{H100: \texttt{RegMix} + \texttt{Tail-55\%}} & \hl{-15\%} P1; \hl{-45\%} P2 (\hlg{-42\%}) & True-2B: \hlg{35.64\% vs 35.28\%}; 0.27\% blind error \\
-      \textbf{H100: \texttt{PP=4} \& Negative Ablations} & \hlg{29.0\,GB} ($2\text{N}\times 2\text{G}$) & Rejected FP8 LM Head (-1.39\,pp) and 3:1 SWA (-0.44\,pp) \\
       \textbf{5090: Opt Dense \& MoE vs Paper} & \hlg{+11.5\%} / \hlg{+14.9\%} vs P1 & Live 267B Dense \& 79B MoE (BF16-LM, 0 NaN); MoE+data \hlg{-45--50\%}$^*$ \\
     \end{tabular}
   \end{tcolorbox}

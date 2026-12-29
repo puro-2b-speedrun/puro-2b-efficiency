@@ -1,11 +1,11 @@
 # Puro-2B Compute Efficiency — 10-Minute 3-Speaker Script (English)
 
-> **Synced with**: `presentation/slides.pdf` (15 slides, 16:9)  
-> **Target Pacing**: **7 min 30 sec – 8 min 00 sec** spoken aloud (~1,080 spoken words at ~140 WPM, comfortably inside the 10-minute presentation limit with buffer for speaker handoffs and 2 minutes of Q&A)  
+> **Synced with**: `presentation/slides.pdf` (13 slides, 16:9)  
+> **Target Pacing**: **6 min 40 sec – 7 min 10 sec** spoken aloud (~960 spoken words at ~140 WPM, right on the instructor's 7-minute rehearsal sweet spot!)  
 > **Suggested 3-Part Split (flexible — assign speakers as you prefer)**:
-> - **Part A (Slides 1–6, ~3:00)**: Motivation, H100 cumulative compute savings, `FastGroupedMoE`, 3D `MuonHyperball` bugfix, signal scaling, and `Puro-Next`
-> - **Part B (Slides 7–12, ~3:05)**: Phase-1/Phase-2 data curriculum, Official Puro-15 evaluation breakdown, 17B-to-1.4T scaling checks, cross-node 32 GB co-design, and controlled negative results
-> - **Part C (Slides 13–15, ~1:35)**: Real 16× RTX 5090 deployment (aligned to Paper P1 + why BF16 LM Head), combined projected compute savings, and summary (all 3 stand together for Q&A)
+> - **Part A (Slides 1–6, ~2:55)**: Motivation, H100 cumulative compute savings, `FastGroupedMoE`, 3D `MuonHyperball`, signal scaling, and `Puro-Next`
+> - **Part B (Slides 7–10, ~2:10)**: Phase-1/Phase-2 data curriculum, Official Puro-15 evaluation breakdown, and 17B-to-1.4T scaling checks
+> - **Part C (Slides 11–13, ~1:35)**: Real 16× RTX 5090 deployment (aligned to Paper P1 + why BF16 LM Head), combined projected compute savings, and summary (all 3 stand together for Q&A)
 >
 > **Delivery Tips (per `docs/REQUIREMENTS_AND_RUBRIC.md`)**:
 > 1. For every main chart, briefly state **the x-axis, y-axis, and what the bars/curves represent** before giving the headline takeaway.
@@ -75,35 +75,25 @@ A very fair question right after Slide 9 is: our True-2B proxy only covers about
 - On the **left**, we plot MoE's gain over Dense as we push overtraining up to **220 tokens per parameter**. Instead of shrinking, MoE's margin widens steadily from **+0.40 pp** to **+1.45 pp**, meaning the heavily overtrained 700-TPP regime actually favors MoE more.
 - On the **right**, we fit a 4-scale scaling law (solid = MoE, dashed = Dense, log tokens vs annealed Phase-1 loss). Holding out all 2B data, the red diamonds blind-predict True-2B loss within **0.27%** error, giving us solid confidence in scaling transfer.
 
-### Slide 11 — Cross-Node 32 GB Co-Design: `PP=4` Rebalancing (5:10 – 5:40, ~30s)
-To prepare for 32 GB multi-node clusters, we benchmarked real two-node (`2N×2G`) scaling and caught a single-node profiling trap.
-- On the **left** (cross-node step time in ms), `PP=2` looked 5.5% faster on a single NVLink node, but across two physical nodes it doubled per-GPU AllReduce traffic and ran **22.4% slower** at `GBS=64` (+5.3% even at `GBS=256`). Meanwhile, rebalanced `PP=4 k=2` (`8|8|8|4`) ran **9.5% faster** than Dense.
-- On the **right** (worst-case `DP=1` peak allocated VRAM against the 32 GB red dashed line), official `9|9|9|1` OOMs with MoE at **36.8 GB**. Rebalancing layers off Stage 0 and Stage 3 (`7|8|8|5`) brings full-attention `k=3` down to **29.0 GB** at `DP=1` (~26 GB at 96-GPU `DP=24`).
-
-### Slide 12 — Controlled Negative Results on H100 (5:40 – 6:05, ~25s)
-Finally, two controlled negative experiments on H100 saved our production runs from two major pitfalls:
-- On the **left** (2B gradient norm vs step), `TE FP8 LM Head` looked lossless for the first 1,000 steps, but after **step 1,250** logit sharpening caused a **5×** gradient blowup and a **-1.39 pp** drop; keeping the LM head in BF16 (green) restored stability immediately.
-- On the **right** (delta Official Puro-15 across scales), `3:1 SWA + GQA 16:4` improved small proxies (+0.30 to +0.33 pp) but reversed to **-0.44 pp** on True-2B. Since rebalanced `PP=4` already fits full attention under 32 GB, we pruned SWA cleanly.
-
 > *[Handoff: Part B → Part C]*  
 > Next, our third teammate will present our real 16× RTX 5090 deployment results and wrap up.
 
 ---
 
-## Part C: Real 16× RTX 5090 Deployment & Summary (Slides 13–15, ~1:35)
+## Part C: Real 16× RTX 5090 Deployment & Summary (Slides 11–13, ~1:35)
 
-### Slide 13 — Real 16× RTX 5090: Opt Dense vs MoE & Why BF16 (6:05 – 6:50, ~45s)
+### Slide 11 — Real 16× RTX 5090: Opt Dense vs MoE & Why BF16 (5:05 – 5:50, ~45s)
 Now let's look at real deployment on two nodes of **16× RTX 5090** (note that here `2N×8G` runs full `GBS=1536` with 96 microbatches per step, which amortizes `PP=2` communication unlike the small-batch 4-GPU setup on Slide 11).
 - On the **right**, we compare throughput in tokens/s/GPU, with percentages aligned strictly against **Paper Phase 1 (`20.3k`, 24 GPUs)**. Keeping the official P1 `18|10` layout and adding 3-layer recompute for 16-GPU 32 GB VRAM, pinning FlashAttention-2 to stop a cuDNN memory leak, and adding BF16 AllReduce (with FP32 local accumulation), **`Opt Dense`** runs at **22.6k tok/s**—**+11.5%** over Paper P1 (**+31%** over the 24–96 GPU blended average, noting 16 vs 24 GPUs). After fixing SM120's `mbs=2` CPU-dispatch bottleneck, **`Safe MoE v2`** reaches **23.3k tok/s** (**+14.9%** over Paper P1).
 - On the **left**, we plot only our **three genuinely measured curves on the same 16×5090 cluster** (validation loss vs GPU-hours). Blue **`Opt Dense`** has run continuously with zero NaNs up to **266.8B tokens** as of last night (231B shown on this plot), and green **`Safe MoE v2`** ran cleanly to **78.6B tokens** (0 NaN).
 - Why BF16 LM Head instead of FP8? Look at the red **`MoE v1 (FP8)`** curve: even though FP8 LM Head pushed throughput to **28.9k (+42% vs P1)**, live training **diverged sharply at step 5,200** (+0.164 nats)—matching our H100 negative result. Switching to BF16 LM Head eliminated gradient spikes immediately.
 
-### Slide 14 — Projected RTX 5090 Compute Savings: Speed + Data Reduction (6:50 – 7:20, ~30s)
+### Slide 12 — Projected RTX 5090 Compute Savings: Speed + Data Reduction (5:50 – 6:20, ~30s)
 Putting real 16×5090 throughput together with our H100-verified MoE data cuts gives this total GPU-hour outlook against the 22.5k paper baseline and the 15.8k (-30%) target line:
 - Measured 16×5090 throughput alone at full 1.40T (with a +5% buffer) saves **20% to 22%** (blue bars: **18.0k** for Opt Dense, **17.5k** for Safe MoE v2).
 - Pairing **`Safe MoE v2`** with our two H100-verified MoE winners from Slide 8—`RegMix` plus `Unif-65%` or `Tail-55%` (noting Dense needs milder P2 cuts)—projects **11.3k to 12.5k GPU-hours** (**-45% to -50%**). This explicitly assumes 16-GPU per-GPU throughput holds under multi-node Phase-2 scaling; our next steps are 48–96 GPU Phase-2 validation, fixing MoE's 12.5k checkpoint OOM, and final 15-benchmark evaluation against 57.81.
 
-### Slide 15 — Summary, Contributions & AI Usage (7:20 – 7:40, ~20s)
+### Slide 13 — Summary, Contributions & AI Usage (6:20 – 6:40, ~20s)
 > *[All three teammates stand together at the front]*
 
 To summarize: on H100, `FastGroupedMoE` + `scale=2.5`, `Puro-Next` with 25% Mix-MTP, `RegMix` + `Tail-55%`, and rebalanced `PP=4` achieve **-42% compute** while beating Dense (**35.64% vs 35.28%**). On real 16× RTX 5090, Opt Dense and Safe MoE v2 deliver **+11.5% and +14.9%** throughput over Paper P1, projecting **-45% to -50%** combined savings with MoE data cuts.
@@ -123,8 +113,8 @@ For team contributions, the three of us—Changxun Pan, Junhao Huang, and Zhengy
 3. **Q: Why did MoE run 11%–16% faster than Dense on H100, but only ~3% faster than Opt Dense in safe BF16 mode on RTX 5090?**  
    **A**: Two SM120 hardware differences: (1) RTX 5090 has a much larger FP8-to-BF16 throughput gap—our TE Linear microbenchmark measured `554 vs 227 TF/s (2.44×)`, consistent with the paper Table 2 nominal FP32-acc peak of `419 vs 209.5 TF/s (2.00×)`—making FP8 Dense very fast; (2) 32 GB VRAM forces `mbs=2`, where doubling kernel launches hits a CPU-dispatch wall (`2.79 ms` CPU vs `1.69 ms` GPU). Our fused routing, static FP8 weight cache, and CUDA Graphs rescued 5090 MoE from `+53.8%` slower down to `7.02s → 3.73s`; once we keep the 152k LM head in BF16 for stability, the LM head takes a larger share of step time, leaving Safe MoE v2 `+3%` ahead of Opt Dense (`+14.9%` over Paper P1).
 
-4. **Q: Slide 11 says `PP=4` beats `PP=2` cross-node, yet Slide 13 runs `PP=2` on 16×5090—why?**  
-   **A**: Different batch size and node topology: Slide 11 tested 4 GPUs (`2N×2G`) at small `GBS=64`, where `PP=2` had too few microbatches to hide inter-node AllReduce. Slide 13 runs 16 GPUs (`2N×8G`) at full `GBS=1536` (96 microbatches/step), which cleanly hides `PP=2` communication. When scaling out to 48–96 GPUs in Phase 2 (where microbatches drop to 32), we will re-benchmark `PP=2` vs `PP=4` on the target cluster.
+4. **Q: Why does 16×5090 (Slide 11) run `PP=2` instead of `PP=4`?**  
+   **A**: Batch size and node topology: in small-batch 4-GPU (`2N×2G`, `GBS=64`) cross-node tests, `PP=2` had too few microbatches to hide inter-node AllReduce. On 16×5090 (`2N×8G`) at full `GBS=1536` (96 microbatches/step), `PP=2` cleanly hides communication. When scaling out to 48–96 GPUs in Phase 2 (where microbatches drop to 32), we will re-benchmark `PP=2` vs `PP=4` on the target cluster.
 
 5. **Q: Why did you reject FP8 LM Head on both H100 and RTX 5090?**  
    **A**: On both clusters, late-stage logit sharpening across the 152k vocabulary exceeded E4M3 blockwise precision, triggering `5×` gradient spikes after step 1,250 on H100 (`-1.39 pp`) and live divergence at step 5,200 on 5090 (`+0.164 nats`), independently confirming DeepSeek-V3's precision rule.
