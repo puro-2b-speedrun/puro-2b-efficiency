@@ -31,13 +31,13 @@
 3. 叠加 Phase 1 `RegMix`（省 15% P1），蓝色缩小、绿色不变，降到 **85%**；
 4. 再叠加 Phase 2 `Tail-55%`（省 45% P2），联合降至 **58%**（总省 **42%**，`k=2` 达 **-46%**），并且 True-2B 代理得分反超 Dense（**35.64% vs 35.28%**）。
 
-### Slide 4 — Single-Kernel `FastGroupedMoE` & 3D `MuonHyperball`（1:15 – 1:55，约 40 秒）
+### Slide 4 — Single-Kernel `FastGroupedMoE` & 3D `MuonHyperball`（1:15 – 1:50，约 35 秒）
 我们把稠密 MLP 换成 16 个宽 768 的专家（总容量 2×，激活 `k=2` 或 `k=3`）。
 - 看**右图**（H100 单层耗时，单位毫秒）：原版 `TEGroupedMLP` 靠 Python 循环串行发射 16 个小 GEMM，FP8 要 **6.87 ms**，反而比 Dense FP8（**3.08 ms**）慢 **2.23 倍**。我们融合 Triton 路由与单核 `torch._grouped_mm`（零同步），把单层压到 **1.36 ms（-56%）**，带来 **10.6%–16.0%** 的 H100 端到端提速。
-- **左下角**是 True-2B 踩到的关键 Bug：3D `MuonHyperball` 需要把 16 个专家各自投影到独立球面，但 Megatron `optimizer.py:689` 拷贝 FP32 主权重时丢掉了逐专家标记，导致优化器把 16 个专家当成**同一个共享矩阵**归一化——专家范数拉偏 **1.585 倍**、Loss 卡在落后 Dense **+0.053 nats**。透传标记后半径比锁回 **1.0025 倍**，Loss 立刻反超。
+- **左下角**是配套的 3D `MuonHyperball`：我们将 16 个专家分别独立投影到各自的超球面上（并对 SwiGLU 的 `gate` 与 `up` 分别正交化，将最大/最小范数比锁在 **1.0025 倍**），同时把专家学习率按 $1/\sqrt{E/k}\approx \mathbf{0.35}$ 缩放，以匹配单专家更小的有效批量。
 
-### Slide 5 — Restoring Expert Signal Scale Under `MuonHyperball`（1:55 – 2:25，约 30 秒）
-修完球面漂移后，早期仍有冷启动差距。原因很直观：把稠密 FFN 拆成 16 个小专家后，输出幅值天然缩小约 **4 倍**；而 `MuonHyperball` 锁死了权重球面范数，权重长不大。我们在路由权重上乘零算力常数 **`scale=2.5`** 直接补回信号尺度。
+### Slide 5 — Restoring Expert Signal Scale Under `MuonHyperball`（1:50 – 2:20，约 30 秒）
+即使每个专家的球面范数都已平衡，细粒度 MoE 在早期仍有冷启动差距。原因很直观：把稠密 FFN 拆成 16 个小专家后，输出幅值天然缩小约 **4 倍**；而 `MuonHyperball` 锁死了权重球面范数，权重长不大。我们在路由权重上乘零算力常数 **`scale=2.5`** 直接补回信号尺度。
 - **左图**（0.35B 验证 Loss 曲线）：绿线 `scale=2.5` 消除了 **80.7%** 的早期差距；
 - **右图**（True-2B 10.5B token）：零调参迁移后 `MoE k=3` 在 **19/19** 验证点全程领先 Dense，15 项均分高出 **+0.56 pp**（**35.10% vs 34.53%**，HumanEval **+5.49 pp**）。
 

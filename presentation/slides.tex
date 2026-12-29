@@ -265,12 +265,11 @@
           {3D $[E,2F_e,H]$ $\to$ 1$\times$ \texttt{\_grouped\_mm} (0 sync)};
       \end{tikzpicture}
 
-      \vspace{1.4mm}
-      \raggedright\scriptsize
-      \begin{itemize}\setlength{\itemsep}{2pt}
-        \item \textbf{3D \texttt{MuonHyperball}:} Projects each of the 16 experts onto its own sphere (separate \texttt{gate}/\texttt{up} orthogonalization, expert LR $\times 0.35$).
-        \item \textbf{Bug (\texttt{optimizer.py:689}):} Megatron's FP32 master-weight copy stripped per-expert flags, so \texttt{MuonH} normalized all 16 experts as \textbf{one shared matrix}—norms drifted \hlr{1.585$\times$} apart (+0.053 nats stall).
-        \item \textbf{Fix:} Forwarding the flags to FP32 master weights restored per-expert spheres (\hlg{1.0025$\times$} ratio) and immediately beat Dense.
+      \vspace{2.2mm}
+      \raggedright\footnotesize
+      \begin{itemize}\setlength{\itemsep}{3.5pt}
+        \item \textbf{3D \texttt{MuonHyperball}:} Projects each of the 16 experts onto its own sphere with separate \texttt{gate}/\texttt{up} orthogonalization (\hlg{1.0025$\times$} norm ratio).
+        \item \textbf{Expert step scaling:} Scales expert LR by \hl{0.35} ($1/\sqrt{E/k}$) to match the smaller per-expert batch size.
       \end{itemize}
     \end{column}
 
