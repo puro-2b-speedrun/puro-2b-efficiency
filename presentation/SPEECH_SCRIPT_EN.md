@@ -22,7 +22,7 @@ Hello everyone. Today we're presenting our work on **Improving the Compute Effic
 ### Slide 2 — Motivation: Where Puro-2B Spends Compute (0:15 – 0:45, ~30s)
 Let's start with why we picked these three levers.
 - On the **left**, we break down per-token FLOPs for Puro-2B. At 700 tokens per parameter, the model is heavily capacity-limited, yet it still spends **54.1%** of its compute inside dense SwiGLU MLPs. Replacing dense FFNs with sparse MoE both lowers FLOPs and doubles capacity.
-- On the **right**, we split the paper's 22.5k GPU-hours by training stage: **Phase 2** alone consumes **73%** (16.5k hours). Auditing the official shards revealed two more levers: Phase 1 puts **49.2%** of its tokens into low-yield web and synthetic text versus only **14.1%** Math and Code, and Phase 2 is strictly sorted from lower to higher quality.
+- On the **right**, we split the paper's 22.5k GPU-hours across its two training stages: **Phase 1 (P1, 439B tokens, 24 GPUs)** is broad general pretraining, while **Phase 2 (P2, 960B tokens, 73% of GPU-hours)** is a quality-sorted curriculum stage. Auditing the official shards revealed two more levers: P1 puts **49.2%** of its tokens into low-yield web and synthetic text versus only **14.1%** Math and Code, and P2 is strictly sorted from lower to higher quality.
 
 ### Slide 3 — Our Approach: Cumulative Compute Reduction on H100 (0:45 – 1:15, ~30s)
 This stacked bar chart shows how our three levers accumulate step by step on H100. The x-axis shows cumulative compute relative to the 1.40T Dense baseline; blue is Phase 1, green is Phase 2, and the red dashed line marks the 70% (-30%) target:

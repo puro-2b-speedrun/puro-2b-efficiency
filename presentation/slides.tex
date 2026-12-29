@@ -200,13 +200,13 @@
       \end{cardbox}
     \end{column}
     \begin{column}{0.32\textwidth}
-      \begin{cardbox}[softbg]{cblue}{2. Skewed Phase-1 Mix}
-        Nearly half of Phase 1 (49.2\%) is web and synthetic text, versus 14.1\% Math and Code. Reweighting the same corpus saves tokens with zero external data.
+      \begin{cardbox}[softbg]{cblue}{2. Phase 1 (P1): Broad Pretraining}
+        First stage (439B tokens, 24 GPUs) puts 49.2\% into web/synthetic text vs 14.1\% Math \& Code. Reweighting the same corpus saves tokens with zero external data.
       \end{cardbox}
     \end{column}
     \begin{column}{0.32\textwidth}
-      \begin{cardbox}[softbg]{emerald}{3. Long Phase 2 (73\% GPU-h)}
-        Phase 2 dominates total compute and is sorted from lower to higher quality. Training only on the high-density tail cuts Phase-2 cost without hurting accuracy.
+      \begin{cardbox}[softbg]{emerald}{3. Phase 2 (P2): Quality Curriculum}
+        Second stage (960B tokens, 73\% GPU-h) is sorted from lower to higher quality. Training only on the high-density tail cuts P2 cost without hurting accuracy.
       \end{cardbox}
     \end{column}
   \end{columns}
